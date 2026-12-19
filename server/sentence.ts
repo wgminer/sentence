@@ -665,6 +665,8 @@ export async function handle(
 
   if (task === 'complete') {
     const text = str(body.text, MAX_TEXT, 'text', true)
+    // Nothing to add right after a finished sentence; a trailing space asks for another.
+    if (/[.!?]["'\u201d\u2019)\]]*$/.test(text)) return { completion: '' }
     const out = await callJSON<{ completion: string }>(
       'complete',
       COMPLETE_SYSTEM,

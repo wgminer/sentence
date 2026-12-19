@@ -86,6 +86,7 @@ export default {
     const day = await budget.reserve(worst, Number(env.DAILY_BUDGET_USD) * 1_000_000)
     if (!day) return fail(429, RESTING)
 
+    // Stays at the worst case if a model call starts but never reports its tokens.
     let actual = worst
     const onUsage = (u: Usage) => {
       if (u.in != null && u.out != null) actual = Math.ceil(u.in * priceIn + u.out * priceOut)
