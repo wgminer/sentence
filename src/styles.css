@@ -387,7 +387,7 @@ button:disabled {
 .tight-text {
   margin: 0;
   font-family: var(--serif);
-  font-size: 0.72em;
+  font-size: clamp(17px, 0.85rem + 0.75vw, 23px);
   line-height: 1.45;
   color: var(--ink);
   white-space: pre-wrap;
