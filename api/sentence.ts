@@ -45,7 +45,7 @@ function streamed(body: Record<string, unknown>): Response {
     async start(controller) {
       const line = (obj: unknown) => controller.enqueue(encoder.encode(JSON.stringify(obj) + '\n'))
       try {
-        const result = (await handle(body, undefined, line)) as Record<string, unknown>
+        const result = await handle(body, undefined, line)
         line({ done: true, ...result })
       } catch (err) {
         const status = (err as { status?: number }).status ?? 500

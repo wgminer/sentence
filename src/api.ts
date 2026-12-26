@@ -1,3 +1,7 @@
+import type { PublicCall } from '../server/sentence'
+import { logCall } from './calls'
+import type { TextEdit } from './tokens'
+
 export interface Alternate {
   text: string
   /** The whole text with this option applied, sent only when the swap forces a repair nearby. */
@@ -6,27 +10,37 @@ export interface Alternate {
   nuance?: string
 }
 
-export interface Readback {
-  issue: string
-  fixed: string
+/** What a small edit is for. */
+export type Rule = 'mistakes' | 'filler' | 'plain' | 'repeats'
+
+export interface RuleEdit extends TextEdit {
+  rule: Rule
 }
 
 const ENDPOINT = import.meta.env.VITE_SENTENCE_API || './api/sentence'
+
+let model = ''
+/** Development only: ask for a particular model. The public API ignores it. */
+export const setModel = (id: string) => {
+  model = id
+}
+const withModel = (body: Record<string, unknown>) => JSON.stringify(model ? { ...body, model } : body)
 
 async function call<T>(body: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   const res = await fetch(ENDPOINT, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
+    body: withModel(body),
     signal,
   })
   const data = await res.json().catch(() => ({}))
   if (!res.ok) throw new Error((data as { error?: string }).error || `Request failed (${res.status})`)
+  logCall((data as { call?: PublicCall }).call)
   return data as T
 }
 
 export const requestAlternates = (
-  body: { text: string; span: string; tried: string[] },
+  body: { text: string; span: string; tried: string[]; count: number },
   signal?: AbortSignal,
 ) => call<{ alternates: Alternate[] }>({ task: 'alternates', ...body }, signal).then((r) => r.alternates)
 
@@ -35,14 +49,14 @@ export const requestAlternates = (
  * option arrives. Resolves with the full list.
  */
 export async function streamAlternates(
-  body: { text: string; span: string; tried: string[] },
+  body: { text: string; span: string; tried: string[]; count: number },
   onItem: (soFar: Alternate[]) => void,
   signal?: AbortSignal,
 ): Promise<Alternate[]> {
   const res = await fetch(ENDPOINT, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ task: 'alternates', stream: true, ...body }),
+    body: withModel({ task: 'alternates', stream: true, ...body }),
     signal,
   })
   if (!res.ok || !res.body) {
@@ -55,12 +69,13 @@ export async function streamAlternates(
   let buf = ''
   const take = (line: string): Alternate[] | null => {
     if (!line.trim()) return null
-    const msg = JSON.parse(line) as { alternate?: Alternate; done?: boolean; alternates?: Alternate[]; error?: string }
+    const msg = JSON.parse(line) as { alternate?: Alternate; done?: boolean; alternates?: Alternate[]; error?: string; call?: PublicCall }
     if (msg.error) throw new Error(msg.error)
     if (msg.alternate) {
       items.push(msg.alternate)
       onItem([...items])
     }
+    logCall(msg.call)
     return msg.done ? (msg.alternates ?? items) : null
   }
   for (;;) {
@@ -86,48 +101,30 @@ export const requestBatch = (
     (r) => r.words,
   )
 
-/**
- * Instant, context-aware synonyms from Datamuse (free, no key). Sends only the
- * word and its immediate neighbors. Empty on any failure.
- */
-export async function thesaurus(
-  span: string,
-  left: string,
-  right: string,
+/** One sentence recast around the words just chosen, which arrive marked in both texts. */
+export const requestRewrite = (
+  body: { text: string; sentence: string; was: string; now: string; keep: string[] },
   signal?: AbortSignal,
-): Promise<Alternate[]> {
-  const q = new URLSearchParams({ ml: span, max: '12' })
-  if (left) q.set('lc', left)
-  if (right) q.set('rc', right)
-  try {
-    const res = await fetch(`https://api.datamuse.com/words?${q}`, { signal })
-    if (!res.ok) return []
-    const rows = (await res.json()) as { word: string }[]
-    const cap = /^[A-Z]/.test(span)
-    const upper = span.length > 1 && span === span.toUpperCase()
-    const seen = new Set([span.toLowerCase()])
-    const out: Alternate[] = []
-    for (const r of rows) {
-      let w = r.word
-      if (seen.has(w.toLowerCase())) continue
-      seen.add(w.toLowerCase())
-      if (upper) w = w.toUpperCase()
-      else if (cap) w = w[0].toUpperCase() + w.slice(1)
-      out.push({ text: w, nuance: 'thesaurus' })
-      if (out.length >= 6) break
-    }
-    return out
-  } catch {
-    return []
-  }
-}
+) => call<{ shift: string; sentence: string }>({ task: 'rewrite', ...body }, signal)
+
+/** The other sentences a changed one reaches. Sentences are character ranges in `text`. */
+export const requestSpread = (
+  body: {
+    text: string
+    sentences: { start: number; end: number }[]
+    changed: number
+    before: string
+    shift: string
+    keep: string[]
+  },
+  signal?: AbortSignal,
+) =>
+  call<{ changes: { index: number; sentence: string; why: string }[] }>({ task: 'spread', ...body }, signal).then(
+    (r) => r.changes,
+  )
 
 export const requestReadback = (body: { text: string }, signal?: AbortSignal) =>
-  call<Readback>({ task: 'readback', ...body }, signal)
+  call<{ edits: RuleEdit[] }>({ task: 'readback', ...body }, signal).then((r) => r.edits)
 
 export const requestCompletion = (body: { text: string }, signal?: AbortSignal) =>
   call<{ completion: string }>({ task: 'complete', ...body }, signal).then((r) => r.completion)
-
-/** A clearer, more succinct version of the whole text. Empty text means it's already tight. */
-export const requestTighten = (body: { text: string; flags: string[] }, signal?: AbortSignal) =>
-  call<{ text: string; note: string }>({ task: 'tighten', ...body }, signal)

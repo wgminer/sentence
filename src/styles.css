@@ -8,11 +8,6 @@
   --accent: #c8442a;
   --accent-soft: rgba(200, 68, 42, 0.1);
   --sel: rgba(232, 182, 63, 0.32);
-  --adverb: #3b6fb8;
-  --passive: #3a8a58;
-  --complex: #8a52b8;
-  --hard: rgba(226, 170, 40, 0.2);
-  --vhard: rgba(214, 72, 52, 0.16);
   --serif: 'Newsreader', 'Iowan Old Style', Georgia, serif;
   --mono: 'IBM Plex Mono', ui-monospace, 'SF Mono', Menlo, monospace;
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
@@ -30,11 +25,6 @@
     --accent: #ff7b5c;
     --accent-soft: rgba(255, 123, 92, 0.12);
     --sel: rgba(232, 182, 63, 0.22);
-    --adverb: #7aa7ea;
-    --passive: #6cc08c;
-    --complex: #b98ce4;
-    --hard: rgba(232, 182, 63, 0.16);
-    --vhard: rgba(255, 110, 85, 0.16);
     color-scheme: dark;
   }
 }
@@ -49,11 +39,6 @@
   --accent: #ff7b5c;
   --accent-soft: rgba(255, 123, 92, 0.12);
   --sel: rgba(232, 182, 63, 0.22);
-  --adverb: #7aa7ea;
-  --passive: #6cc08c;
-  --complex: #b98ce4;
-  --hard: rgba(232, 182, 63, 0.16);
-  --vhard: rgba(255, 110, 85, 0.16);
   color-scheme: dark;
 }
 
@@ -105,26 +90,16 @@ button:disabled {
 .bar {
   position: fixed;
   inset: 0 0 auto 0;
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr; /* keeps the layout toggle centered */
   align-items: center;
-  justify-content: space-between;
   gap: 16px;
   padding: 18px 24px;
   z-index: 5;
 }
 
-.brand {
-  font-family: var(--serif);
-  font-size: 19px;
-  font-weight: 500;
-  letter-spacing: -0.01em;
-}
-
-.brand .dot {
-  color: var(--accent);
-}
-
 .tools {
+  justify-self: end;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -147,6 +122,11 @@ button:disabled {
   background: var(--hair);
 }
 
+.ghost-icon {
+  display: grid;
+  place-items: center;
+}
+
 .app {
   min-height: 100vh;
 }
@@ -154,32 +134,126 @@ button:disabled {
 /* ---- the page ---------------------------------------------------------- */
 
 .stage {
-  min-height: 100vh;
-  min-height: 100dvh;
+  --type: clamp(22px, 1.1rem + 1.15vw, 32px);
+  --measure: calc(31 * var(--type));
+  --min-edge: 64px;
+  /* Centers the wrapped column. The single line starts at the same place. */
+  --edge: max(var(--min-edge), (100vw - var(--measure)) / 2);
+  height: 100vh;
+  height: 100dvh;
   display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 120px 24px 140px;
+  align-items: flex-start;
+  padding: 120px var(--edge) 140px;
+  overflow: auto;
+  overscroll-behavior-x: contain; /* a swipe past the start shouldn't go back a page */
 }
 
+/* The single line has its own scrollbar, below. */
+.stage:not(.wrap) {
+  scrollbar-width: none;
+}
+
+.stage:not(.wrap)::-webkit-scrollbar {
+  display: none;
+}
+
+/* Taller than it looks, so it's easy to grab. */
+.scrollbar {
+  position: fixed;
+  left: 50%;
+  bottom: 12px;
+  z-index: 4;
+  width: 160px;
+  height: 24px;
+  margin-left: -80px;
+  opacity: 0;
+  touch-action: none;
+  transition: opacity 0.4s var(--ease);
+}
+
+.scrollbar.on {
+  opacity: 1;
+  transition-duration: 0.15s;
+}
+
+.scrollbar::before,
+.scrollbar-thumb {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  height: 3px;
+  margin-top: -1.5px;
+  border-radius: 2px;
+}
+
+.scrollbar::before {
+  content: '';
+  right: 0;
+  background: var(--hair);
+}
+
+.scrollbar-thumb {
+  background: var(--muted);
+  transition: background 0.15s;
+}
+
+.scrollbar:hover .scrollbar-thumb,
+.scrollbar.held .scrollbar-thumb {
+  background: var(--ink-2);
+}
+
+/* While a word is open. The app can still scroll to the word itself. */
+.stage.locked {
+  overflow: hidden;
+  padding-right: calc(var(--edge) + var(--bar-x, 0px));
+  padding-bottom: calc(140px + var(--bar-y, 0px));
+}
+
+/* As wide as the text, which runs on one line; the stage scrolls sideways. */
 .column {
-  width: 100%;
-  max-width: 31em;
+  flex: 1 0 auto;
+  margin-block: auto; /* centers, but never pushes tall text off the top */
   font-family: var(--serif);
-  font-size: clamp(22px, 1.1rem + 1.15vw, 32px);
+  font-size: var(--type);
+}
+
+.wrap .column {
+  flex: 0 1 var(--measure);
+  min-width: 0;
 }
 
 .text {
+  --ahead: min(12em, 50vw); /* room past the end for the suggested words */
   margin: 0;
-  padding: 0;
+  padding: 0 var(--ahead) 0 0;
   font-family: inherit;
   font-size: inherit;
   font-weight: 380;
   line-height: 1.5;
   letter-spacing: -0.003em;
+  white-space: pre;
+  font-optical-sizing: auto;
+}
+
+.wrap .text {
+  --ahead: 0px;
   white-space: pre-wrap;
   overflow-wrap: break-word;
-  font-optical-sizing: auto;
+}
+
+/* The typed - or * keeps its width, so the textarea's text still lines up,
+   with a bullet drawn in its place. */
+.bullet {
+  position: relative;
+  color: transparent;
+}
+
+.bullet::before {
+  content: '\2022';
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  color: var(--muted);
 }
 
 /* One surface for writing and choosing. The mirror draws the text; the
@@ -212,9 +286,25 @@ button:disabled {
   color: transparent;
 }
 
+/* An open word is highlighted in the mirror. Any other selection, such as
+   select all, is drawn here. */
+.surface:not(.focusing, .fixing) .area::selection {
+  background: var(--sel);
+}
+
+/* The fix can move words, so the caret would sit in the wrong place. */
+.fixing .area {
+  caret-color: transparent;
+}
+
 .area::placeholder {
   color: var(--muted);
   -webkit-text-fill-color: var(--muted);
+}
+
+.end {
+  scroll-margin-right: var(--ahead);
+  scroll-margin-bottom: 3em;
 }
 
 .ghost-text {
@@ -225,10 +315,6 @@ button:disabled {
 /* iA-style focus: when a word is open, the rest of the text steps back. */
 .mirror > span {
   transition: opacity 0.3s var(--ease);
-}
-
-.surface.focusing .mirror > span:not(.selspan) {
-  opacity: 0.45;
 }
 
 .selspan {
@@ -249,170 +335,89 @@ button:disabled {
   text-decoration-color: var(--accent);
 }
 
-/* ---- clarity ------------------------------------------------------------ */
+/* ---- a change moving outward ------------------------------------------- */
 
-/* Marks only show while writing; opening a word puts them away so the list
-   reads cleanly. Nothing here may change layout: the mirror has to match the
-   textarea exactly. */
-.surface.clarity:not(.focusing) .mirror .cl-hard {
-  background: var(--hard);
+/* The sentence being recast breathes; the words the writer picked hold still. */
+.mirror > span.rewriting {
+  animation: breathe 1.6s ease-in-out infinite;
 }
 
-.surface.clarity:not(.focusing) .mirror .cl-vhard {
-  background: var(--vhard);
+@keyframes breathe {
+  50% {
+    opacity: 0.4;
+  }
 }
 
-.surface.clarity:not(.focusing) .mirror :is(.cl-adverb, .cl-passive, .cl-complex) {
-  text-decoration-line: underline;
-  text-decoration-thickness: 0.07em;
-  text-underline-offset: 0.2em;
-  text-decoration-skip-ink: none;
+.mirror > span.reached {
+  text-decoration: underline dotted var(--faint);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.22em;
 }
 
-.surface.clarity:not(.focusing) .mirror .cl-adverb {
-  text-decoration-color: var(--adverb);
+.mirror > span.offered {
+  text-decoration-color: var(--accent);
 }
 
-.surface.clarity:not(.focusing) .mirror .cl-passive {
-  text-decoration-color: var(--passive);
+/* Takes no height, so the text doesn't move when an offer comes or goes. */
+.offer-spot {
+  position: sticky;
+  left: 0; /* measured from inside the stage padding, so this is the text edge */
+  width: min(var(--measure), 100vw - 2 * var(--edge));
+  height: 0;
+  z-index: 16; /* over the dev panel, so its buttons can always be clicked */
 }
 
-.surface.clarity:not(.focusing) .mirror .cl-complex {
-  text-decoration-color: var(--complex);
-}
-
-.clarity-bar {
-  margin-top: 1.6em;
-  font-family: var(--mono);
-  font-size: 12px;
-  color: var(--muted);
-  transition: opacity 0.3s var(--ease);
-}
-
-.surface.focusing ~ .clarity-bar {
-  opacity: 0.3;
-}
-
-.readout {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 14px;
-}
-
-.grade {
-  color: var(--ink-2);
-}
-
-.grade.high {
-  color: var(--accent);
-}
-
-.readout .tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.readout button.tag {
-  color: var(--muted);
-  transition: color 0.15s;
-}
-
-.readout button.tag:hover {
-  color: var(--ink);
-}
-
-.swatch {
-  display: inline-block;
-  width: 9px;
-  height: 9px;
-  border-radius: 2px;
-}
-
-.swatch.hard {
-  background: var(--hard);
-  box-shadow: inset 0 0 0 1px rgba(226, 170, 40, 0.5);
-}
-
-.swatch.vhard {
-  background: var(--vhard);
-  box-shadow: inset 0 0 0 1px rgba(214, 72, 52, 0.45);
-}
-
-.swatch.adverb,
-.swatch.passive,
-.swatch.complex {
-  height: 2px;
-  border-radius: 1px;
-}
-
-.swatch.adverb {
-  background: var(--adverb);
-}
-
-.swatch.passive {
-  background: var(--passive);
-}
-
-.swatch.complex {
-  background: var(--complex);
-}
-
-.tighten {
-  margin-left: auto;
-  color: var(--ink-2);
-  text-decoration: underline;
-  text-underline-offset: 3px;
-  text-decoration-color: var(--faint);
-}
-
-.tighten:hover:not(:disabled) {
-  color: var(--ink);
-  text-decoration-color: currentColor;
-}
-
-.clarity-bar .error {
-  margin-top: 10px;
-  font-size: 12px;
-}
-
-.tight {
-  margin-top: 14px;
-  padding-left: 14px;
-  border-left: 2px solid var(--faint);
+.offer {
+  position: absolute;
+  top: 16px;
+  left: -14px;
+  right: -14px;
+  padding: 12px 14px;
+  scroll-margin: 16px;
+  background: var(--paper);
+  border: 1px solid var(--hair);
+  border-radius: 8px;
   animation: rise-in 0.2s var(--ease);
 }
 
-.tight-text {
+.offer-text {
   margin: 0;
-  font-family: var(--serif);
-  font-size: clamp(17px, 0.85rem + 0.75vw, 23px);
+  font-size: 0.72em;
   line-height: 1.45;
-  color: var(--ink);
-  white-space: pre-wrap;
+  color: var(--ink-2);
 }
 
-.tight-meta {
-  margin: 8px 0 0;
+.offer-text .fresh {
+  color: var(--accent);
+}
+
+.offer-foot {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 14px;
-}
-
-.tight-meta .use {
-  color: var(--accent);
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-
-.tight-meta .dismiss {
+  gap: 4px 12px;
+  margin-top: 8px;
+  font-family: var(--mono);
+  font-size: 12px;
   color: var(--muted);
 }
 
-.tight-meta .dismiss:hover {
+.offer-why {
+  flex: 1 1 12em;
+}
+
+.offer-foot button:hover,
+.offer-use {
   color: var(--ink);
+}
+
+.offer kbd {
+  font: inherit;
+  color: var(--muted);
+}
+
+.surface.offering ~ .hint {
+  visibility: hidden;
 }
 
 /* ---- split flap -------------------------------------------------------- */
@@ -460,10 +465,79 @@ button:disabled {
 /* ---- under the text ---------------------------------------------------- */
 
 .hint {
+  position: sticky;
+  left: 0; /* measured from inside the stage padding, so this is the text edge */
+  width: fit-content;
   margin: 1.6em 0 0;
   font-family: var(--mono);
   font-size: 12px;
   color: var(--muted);
+}
+
+.pace {
+  white-space: pre-wrap;
+  font-variant-numeric: tabular-nums;
+  opacity: 0;
+  transition: opacity 0.8s var(--ease);
+}
+
+.pace.on {
+  opacity: 1;
+}
+
+/* Pinned to the bottom of the window, because the open list hangs over the
+   space under the text. */
+.key-hint {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 16px;
+  z-index: 11;
+  width: fit-content;
+  max-width: calc(100vw - 32px);
+  margin: 0 auto;
+  padding: 6px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px 32px;
+  background: var(--paper);
+  color: var(--muted);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.key-hint span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.key-hint .key {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 3px; /* room for a key with a name, like esc */
+  border: 1px solid var(--faint);
+  border-radius: 4px;
+}
+
+.key-hint .key:hover {
+  color: var(--ink);
+  background: var(--hair);
+}
+
+.key-hint .key:last-of-type {
+  margin-right: 4px;
+}
+
+/* Hidden, not removed, so the centered text doesn't move when a word opens. */
+.surface.focusing ~ .hint {
+  visibility: hidden;
 }
 
 /* The check sits as a small icon in the top bar; its note drops below it. */
@@ -487,20 +561,28 @@ button:disabled {
   transition: opacity 0.15s, background 0.15s;
 }
 
+/* Only style suggestions, nothing wrong, so the icon is quieter. */
+.check.style .check-icon {
+  color: var(--muted);
+}
+
 .check-icon:hover,
 .check.open .check-icon {
   opacity: 1;
   background: var(--accent-soft);
 }
 
-.issue {
+.issues {
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
   width: max-content;
-  max-width: min(22rem, calc(100vw - 32px));
+  display: grid;
+  grid-template-columns: auto auto auto;
+  gap: 4px 14px;
   margin: 0;
   padding: 8px 12px;
+  list-style: none;
   border-radius: 8px;
   background: var(--paper);
   border: 1px solid var(--hair);
@@ -509,8 +591,16 @@ button:disabled {
   animation: rise-in 0.2s var(--ease);
 }
 
-.issue .fix {
-  margin-left: 10px;
+.issues li {
+  display: contents;
+}
+
+.issues .count {
+  color: var(--muted);
+  text-align: right;
+}
+
+.issues .fix {
   color: var(--accent);
   text-decoration: underline;
   text-underline-offset: 3px;
@@ -521,24 +611,6 @@ button:disabled {
     opacity: 0;
     transform: translateY(3px);
   }
-}
-
-.with-pulse {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.pulse {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--faint);
-}
-
-.pulse.on {
-  background: var(--accent);
-  animation: pulse 1.1s ease-in-out infinite;
 }
 
 @keyframes pulse {
@@ -561,10 +633,15 @@ button:disabled {
    text, one per line, as a wheel whose active row sits on the word itself.
    Text beyond the phrase around the word fades back while it's open so the
    rows read cleanly over it. */
+.wrap .panel {
+  scroll-margin: 0;
+}
+
 .panel {
   position: absolute;
   z-index: 10;
   max-width: calc(100vw - 32px);
+  scroll-margin: 0 min(8em, 25vw);
   font-size: 1em;
   line-height: 1.5;
   transition: transform 0.18s var(--ease);
@@ -577,14 +654,19 @@ button:disabled {
   }
 }
 
-.surface.listing .mirror > span:not(.selspan) {
+.surface.focusing:not(.undimmed) .mirror > span:not(.selspan) {
   opacity: 0.1;
 }
 
 /* The phrase around the word stays at full strength, so it can be reread
    with each option in place. */
-.surface.focusing .mirror > span.near {
+.surface.focusing:not(.undimmed) .mirror > span.near {
   opacity: 1;
+}
+
+/* With the text at full strength, the rows need a ground of their own. */
+.undimmed .panel li {
+  background: var(--paper);
 }
 
 .alts {
@@ -651,19 +733,29 @@ button:disabled {
 
 /* ---- overlays ---------------------------------------------------------- */
 
-.knobs,
 .pads {
+  justify-self: start;
+  margin-left: -8px; /* lines the word up with the page edge, not its hover box */
   position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.pads-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 
 .pads-menu {
   position: absolute;
   top: calc(100% + 8px);
-  right: 0;
+  left: 0;
   width: 22rem;
   max-width: calc(100vw - 32px);
   max-height: min(60vh, 28rem);
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
   padding: 6px;
   border-radius: 8px;
   background: var(--paper);
@@ -671,28 +763,119 @@ button:disabled {
   z-index: 20;
 }
 
+.pads-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 0 0 6px 8px;
+  border-bottom: 1px solid var(--hair);
+}
+
+.pads-filter {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 0;
+  border: 0;
+  outline: none;
+  background: none;
+  font-size: 12px;
+}
+
+.pads-filter::placeholder {
+  color: var(--muted);
+}
+
+.segments {
+  flex-shrink: 0;
+  display: flex;
+  padding: 2px;
+  border: 1px solid var(--hair);
+  border-radius: 6px;
+}
+
+.segments button {
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.segments button:hover {
+  color: var(--ink);
+}
+
+.segments button[aria-pressed='true'] {
+  background: var(--hair);
+  color: var(--ink);
+}
+
+/* One highlight that slides between the two layouts. The text scrolls under
+   the bar, so the toggle needs a background. */
+.views {
+  position: relative;
+  background: var(--paper);
+}
+
+.views::before {
+  content: '';
+  position: absolute;
+  inset: 2px auto 2px 2px;
+  width: calc(50% - 2px);
+  border-radius: 4px;
+  background: var(--hair);
+  transition: transform 0.2s var(--ease);
+}
+
+.views:has(button:last-child[aria-pressed='true'])::before {
+  transform: translateX(100%);
+}
+
+.views button[aria-pressed='true'] {
+  background: none;
+}
+
+.views button {
+  position: relative; /* above the highlight */
+  transition: color 0.2s;
+  display: grid;
+  place-items: center;
+  padding: 4px 8px;
+}
+
+.pads-none {
+  margin: 0;
+  padding: 6px 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
 .pads-menu ul {
+  min-height: 0;
+  overflow-y: auto;
   list-style: none;
   margin: 0;
   padding: 0;
 }
 
 .pad {
-  display: flex;
-  align-items: center;
+  position: relative;
   border-radius: 6px;
 }
 
-.pad:hover {
+.pads-menu li + li {
+  margin-top: 2px;
+}
+
+.pad.active {
   background: var(--hair);
 }
 
 .pad-open {
-  flex: 1;
-  min-width: 0;
+  width: 100%;
   display: flex;
   align-items: baseline;
-  gap: 10px;
+  gap: 16px;
   padding: 6px 8px;
   text-align: left;
 }
@@ -708,39 +891,43 @@ button:disabled {
   text-overflow: ellipsis;
 }
 
+.pad.active .pad-title,
 .pad.current .pad-title {
   color: var(--ink);
 }
 
-.pad.current .pad-title::before {
-  content: '';
-  display: inline-block;
-  width: 5px;
-  height: 5px;
-  margin: 0 7px 2px 0;
-  border-radius: 50%;
-  background: var(--accent);
+.pad.current .pad-title {
+  font-weight: 600;
 }
 
+/* The age and the delete button share the right edge; delete takes over on
+   hover. The width fits the longer "Delete" so the title never shifts. */
 .pad-age {
   flex-shrink: 0;
+  min-width: 3.9em;
   font-size: 11px;
   color: var(--muted);
+  text-align: right;
 }
 
 .pad-delete {
-  flex-shrink: 0;
-  padding: 4px 8px;
+  position: absolute;
+  inset: 0 0 0 auto;
+  padding: 0 8px;
   color: var(--muted);
   font-size: 14px;
   opacity: 0;
-  transition: opacity 0.12s, color 0.12s;
 }
 
 .pad:hover .pad-delete,
 .pad-delete:focus-visible,
 .pad-delete.confirm {
   opacity: 1;
+}
+
+.pad:hover .pad-age,
+.pad:has(.pad-delete:focus-visible, .pad-delete.confirm) .pad-age {
+  visibility: hidden;
 }
 
 .pad-delete:hover,
@@ -752,27 +939,15 @@ button:disabled {
   font-size: 11px;
 }
 
-.pads-keys {
-  margin: 6px 8px 2px;
-  font-size: 11px;
-  color: var(--muted);
-}
+/* No hover on touch screens, so delete is always there instead of the age. */
+@media (hover: none) {
+  .pad-delete {
+    opacity: 1;
+  }
 
-.knobs-menu {
-  position: absolute;
-  top: calc(100% + 8px);
-  right: 0;
-  width: 19rem;
-  max-width: calc(100vw - 32px);
-  padding: 10px 12px;
-  display: grid;
-  gap: 8px;
-  border-radius: 8px;
-  background: var(--paper);
-  border: 1px solid var(--hair);
-  color: var(--ink-2);
-  font-size: 12px;
-  z-index: 20;
+  .pad-age {
+    visibility: hidden;
+  }
 }
 
 .knob {
@@ -793,47 +968,329 @@ button:disabled {
   font-size: 11px;
 }
 
-.knob.range span {
-  display: grid;
-  gap: 4px;
-  width: 100%;
-}
-
-.knob input[type='range'] {
-  width: 100%;
-  accent-color: var(--accent);
-}
-
-.timing {
+.dev-open,
+.dev-panel {
   position: fixed;
-  left: 24px;
-  bottom: 18px;
-  max-width: calc(100vw - 48px);
+  right: 16px;
+  bottom: 16px;
+  background: var(--paper);
+  border: 1px dashed var(--faint);
+  border-radius: 8px;
+  color: var(--ink-2);
+  font-size: 12px;
+  z-index: 15;
+}
+
+.dev-open {
+  padding: 5px 10px;
+  color: var(--accent);
+}
+
+.dev-open:hover {
+  background: var(--hair);
+}
+
+.dev-panel {
+  width: 20rem;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 100px);
+  overflow-y: auto;
+}
+
+.dev-panel :is(h2, h3, h4) {
+  margin: 0;
+  font-size: inherit;
+  font-weight: 400;
+}
+
+.dev-panel header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 6px 6px 12px;
+}
+
+.dev-panel h2 {
+  color: var(--accent);
+}
+
+.dev-close {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  font-size: 14px;
+  color: var(--muted);
+}
+
+.dev-close:hover {
+  background: var(--hair);
+  color: var(--ink);
+}
+
+.dev-panel section {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--hair);
+}
+
+.dev-panel h3 {
+  color: var(--ink);
+}
+
+.dev-panel .dev-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.dev-all {
+  color: var(--muted);
+}
+
+.dev-all:hover {
+  color: var(--ink);
+}
+
+.dev-texts {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.dev-panel h4,
+.about h4 {
+  margin-top: 0;
+  font-weight: 400;
+  margin-bottom: 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.dev-texts button {
+  display: block;
+  width: calc(100% + 12px);
+  margin-left: -6px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  font-family: var(--serif);
+  font-size: 14px;
+  text-align: left;
+}
+
+.dev-texts button:hover {
+  background: var(--hair);
+  color: var(--ink);
+}
+
+.dev-timing {
+  margin: 0;
   color: var(--muted);
   font-size: 11px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  z-index: 5;
+  line-height: 1.5;
 }
 
-.timing-word {
-  color: var(--ink-2);
+.dev-panel select {
+  max-width: 13rem;
+  padding: 3px 6px;
+  border: 1px solid var(--hair);
+  border-radius: 6px;
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
 }
 
+.calls .speed-row {
+  display: grid;
+  grid-template-columns: 1fr 3.6rem 2.6rem;
+  gap: 8px;
+  margin: 0;
+  font-size: 11px;
+}
+
+.calls summary.speed-row {
+  margin: 0 -6px;
+  font-size: inherit;
+}
+
+.speed-row span:not(:first-child) {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.calls summary {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 -6px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.calls summary:hover,
+.calls details[open] summary {
+  background: var(--hair);
+  color: var(--ink);
+}
+
+.call-time {
+  color: var(--muted);
+}
+
+.calls p {
+  margin: 6px 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.calls pre {
+  max-height: 14rem;
+  margin: 0 0 8px;
+  padding: 6px 8px;
+  overflow-y: auto;
+  border: 1px solid var(--hair);
+  border-radius: 4px;
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 .toast {
   position: fixed;
   left: 50%;
   bottom: 52px;
   transform: translateX(-50%);
-  padding: 8px 14px;
+  padding: 5px 10px;
+  border: 1px solid var(--hair);
   border-radius: 8px;
-  background: var(--ink);
-  color: var(--paper);
+  background: var(--paper);
+  color: var(--ink-2);
   font-size: 12px;
   z-index: 30;
   animation: rise 0.25s var(--ease);
+}
+
+/* Under the bar, so the check's list and Copy's toast open over it. */
+.about {
+  position: fixed;
+  top: 64px;
+  right: 24px;
+  z-index: 4;
+  width: 21rem;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 128px);
+  overflow-y: auto;
+  padding: 14px 16px;
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 1.6;
+  animation: rise-in 0.2s var(--ease);
+}
+
+.about h2 {
+  margin: 0 0 6px;
+  font-family: var(--serif);
+  font-size: 19px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.about .dot {
+  color: var(--accent);
+}
+
+.about h3 {
+  margin: 16px 0 4px;
+  font-size: inherit;
+  font-weight: 400;
+  color: var(--ink);
+}
+
+.about p {
+  margin: 0 0 8px;
+}
+
+/* A job the model hasn't been asked to do yet. */
+.calls .idle {
+  padding: 3px 0 3px 14px; /* lines up with the names that have an arrow */
+  color: var(--muted);
+  opacity: 0.7;
+}
+
+/* The arrow shows that a row opens. */
+.about summary::before {
+  content: '';
+  flex-shrink: 0;
+  align-self: center;
+  width: 5px;
+  height: 5px;
+  margin-right: 1px;
+  border: solid var(--muted);
+  border-width: 1.25px 1.25px 0 0;
+  transform: rotate(45deg);
+  transition: transform 0.15s var(--ease);
+}
+
+.about details[open] summary::before {
+  transform: rotate(135deg);
+}
+
+.about summary span:first-child {
+  flex: 1;
+}
+
+.about dl {
+  margin: 6px 0 10px;
+  font-size: 11px;
+}
+
+.about dl div {
+  display: flex;
+  gap: 8px;
+}
+
+.about dt {
+  flex: 0 0 5.5rem;
+  color: var(--muted);
+}
+
+.about dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.about .credit {
+  margin: 16px 0 0;
+  color: var(--muted);
+}
+
+.about a {
+  color: inherit;
+  text-underline-offset: 3px;
+}
+
+.about a:hover {
+  color: var(--ink);
+}
+
+/* Copy's toast sits just under its button; the rest stay at the bottom. */
+.copy {
+  position: relative;
+}
+
+.copy .toast {
+  position: absolute;
+  inset: calc(100% + 8px) 0 auto auto;
+  transform: none;
+  white-space: nowrap;
+  animation-name: rise-in;
 }
 
 @keyframes rise {
@@ -850,20 +1307,50 @@ button:disabled {
     padding: 14px 16px;
   }
 
+  .bar {
+    gap: 8px;
+  }
+
   .tools {
     gap: 0;
   }
 
   .stage {
-    padding: 96px 16px 140px;
-    align-items: flex-start;
+    --min-edge: 32px;
+    padding-top: 96px;
+  }
+
+  .column {
+    margin-block: 0;
   }
 }
 
-@media (max-width: 480px) {
-  .tools .ghost {
+@media (max-width: 520px) {
+  /* Anchor the menu and the check's note to the bar, so they stay on screen. */
+  .pads,
+  .check {
+    position: static;
+  }
+
+  .pads-menu {
+    left: 16px;
+  }
+
+  .issues,
+  .about {
+    right: 16px;
+  }
+
+  .bar .ghost {
     padding: 5px 6px;
   }
+}
+
+.still *,
+.still *::before,
+.still *::after {
+  transition: none !important;
+  animation: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

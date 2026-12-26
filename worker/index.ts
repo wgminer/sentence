@@ -4,7 +4,7 @@
 //   2. a per-visitor rate limit (Cloudflare's rate limiter, keyed by IP)
 //   3. a daily budget shared by everyone, kept in one Durable Object
 import { DurableObject } from 'cloudflare:workers'
-import { handle, HttpError, type Usage } from '../server/sentence.ts'
+import { handle, HttpError, type CallTrace } from '../server/sentence.ts'
 
 interface Env {
   BUDGET: DurableObjectNamespace<Budget>
@@ -88,7 +88,7 @@ export default {
 
     // Stays at the worst case if a model call starts but never reports its tokens.
     let actual = worst
-    const onUsage = (u: Usage) => {
+    const onCall = ({ usage: u }: CallTrace) => {
       if (u.in != null && u.out != null) actual = Math.ceil(u.in * priceIn + u.out * priceOut)
     }
     const settle = () => budget.settle(day, worst, actual)
@@ -108,7 +108,7 @@ export default {
       ctx.waitUntil(
         (async () => {
           try {
-            const result = (await handle(body, undefined, line, onUsage)) as Record<string, unknown>
+            const result = await handle(body, undefined, line, onCall)
             line({ done: true, ...result })
           } catch (err) {
             const [status, error] = problem(err)
@@ -124,7 +124,7 @@ export default {
     }
 
     try {
-      return new Response(JSON.stringify(await handle(body, undefined, undefined, onUsage)), { headers })
+      return new Response(JSON.stringify(await handle(body, undefined, undefined, onCall)), { headers })
     } catch (err) {
       return fail(...problem(err))
     } finally {

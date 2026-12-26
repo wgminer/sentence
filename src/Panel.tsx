@@ -1,16 +1,21 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { Alternate } from './api'
 
+/** The preview index of the cut row, which stays put while options stream in above it. */
+export const CUT = -1
+
 interface Props {
   open: boolean
   /** Changes whenever a different span opens; the list re-anchors only then. */
   anchorKey: string
+  /** The text wraps, so the list has to fit the window instead of scrolling to it. */
+  wrap: boolean
   /** The words as written, the first row of the wheel. */
   original: string
   items: Alternate[]
   loading: boolean
-  /** More options are still coming in below the ones shown. */
-  pending?: boolean
+  /** Replacements in a full list; bars hold the ones still to come. */
+  slots: number
   error?: string
   preview: number | null
   onCommit: (i: number) => void
@@ -45,10 +50,10 @@ export default function Panel(p: Props) {
       if (!first) return
       const line = parseFloat(getComputedStyle(mirror).lineHeight) || first.height
       const box = surface.getBoundingClientRect()
-      // Keep the list on screen when the word sits near the right edge.
+      const left = first.left - box.left
       const maxLeft = window.innerWidth - 16 - el.offsetWidth - box.left
       setPos({
-        left: Math.max(-box.left + 16, Math.min(first.left - box.left, maxLeft)),
+        left: p.wrap ? Math.max(16 - box.left, Math.min(left, maxLeft)) : left,
         top: first.top + first.height / 2 - line / 2 - box.top,
         line,
       })
@@ -56,17 +61,19 @@ export default function Panel(p: Props) {
     place()
     window.addEventListener('resize', place)
     return () => window.removeEventListener('resize', place)
-  }, [p.open, p.anchorKey])
+  }, [p.open, p.anchorKey, p.wrap])
 
-  // Bring the list into view when it opens near the edge of the window.
+  // Bring the word and its list into view when it opens near or past the edge.
   useEffect(() => {
-    if (pos) ref.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+    if (pos) ref.current?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' })
   }, [pos])
 
   if (!p.open) return null
 
-  // Row 0 is the original; option i is row i + 1.
-  const active = p.preview == null ? 0 : p.preview + 1
+  // Row 0 is the original, option i is row i + 1, and the cut is always last.
+  const bars = p.loading ? Math.max(0, p.slots - p.items.length) : 0
+  const cutRow = p.items.length + bars + 1
+  const active = p.preview == null ? 0 : p.preview === CUT ? cutRow : p.preview + 1
 
   return (
     // Clicks in the list never take focus from the text, so the selection and
@@ -87,35 +94,37 @@ export default function Panel(p: Props) {
         {p.items.map((a, i) => (
           <li
             key={`${a.text}-${i}`}
-            className={`alt${active === i + 1 ? ' here' : ''}${a.text ? '' : ' cut'}`}
+            className={`alt${active === i + 1 ? ' here' : ''}`}
             onMouseDown={(e) => {
               e.preventDefault()
               p.onCommit(i)
             }}
           >
-            {a.text || 'cut it'}
+            {a.text}
           </li>
         ))}
-        {p.items.length > 0
-          ? p.pending && (
-              <li className="alt skeleton" aria-hidden>
-                <span className="skeleton-bar" style={{ width: '3em' }} />
-              </li>
-            )
-          : p.loading
-            ? Array.from({ length: 4 }, (_, i) => (
-                <li key={i} className="alt skeleton" aria-hidden style={{ animationDelay: `${i * 80}ms` }}>
-                  <span className="skeleton-bar" style={{ width: `${3 + ((i * 37) % 4)}em` }} />
-                </li>
-              ))
-            : p.error && (
-                <li className="error">
-                  {p.error}{' '}
-                  <button className="retry" onClick={p.onRegen}>
-                    Try again
-                  </button>
-                </li>
-              )}
+        {Array.from({ length: bars }, (_, i) => (
+          <li key={`bar${i}`} className="alt skeleton" aria-hidden style={{ animationDelay: `${i * 80}ms` }}>
+            <span className="skeleton-bar" style={{ width: `${3 + ((i * 37) % 4)}em` }} />
+          </li>
+        ))}
+        <li
+          className={`alt cut${active === cutRow ? ' here' : ''}`}
+          onMouseDown={(e) => {
+            e.preventDefault()
+            p.onCommit(CUT)
+          }}
+        >
+          cut it
+        </li>
+        {p.error && !p.items.length && (
+          <li className="error">
+            {p.error}{' '}
+            <button className="retry" onClick={p.onRegen}>
+              Try again
+            </button>
+          </li>
+        )}
       </ol>
     </div>
   )

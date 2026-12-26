@@ -1,17 +1,40 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react'
 import {
   carryOver,
   markedText,
   offsetOf,
+  oneLine,
   applyOption,
-  applyText,
-  applyWhole,
+  applyEdits,
+  BULLET,
+  bulletMarks,
+  cutSpan,
   diffRegion,
+  edits,
   wordRange,
+  hasPhrases,
+  isPassage,
+  keptPhrases,
+  locate,
+  replaceRange,
+  sentenceRanges,
+  shiftEdits,
   spanText,
   toText,
+  restoreBreaks,
   tokenize,
+  touchesKept,
   wordIndices,
+  type Range,
   type Tok,
 } from './tokens'
 import {
@@ -19,20 +42,37 @@ import {
   requestBatch,
   requestCompletion,
   requestReadback,
-  requestTighten,
+  requestRewrite,
+  requestSpread,
+  setModel,
   streamAlternates,
-  thesaurus,
   type Alternate,
-  type Readback,
+  type Rule,
+  type RuleEdit,
 } from './api'
-import { useKnobs } from './knobs'
-import KnobsMenu from './KnobsMenu'
+import { useKnobs, type Knobs } from './knobs'
+import DevPanel from './DevPanel'
 import PadsMenu from './PadsMenu'
-import { blankPad, isBlank, loadPads, savePads, type Pads } from './pads'
-import Panel from './Panel'
+import {
+  blankPad,
+  isBlank,
+  loadPads,
+  loadPadSort,
+  savePads,
+  savePadSort,
+  sortPads,
+  type Pads,
+} from './pads'
+import type { SampleSize } from './samplePads'
+import Panel, { CUT } from './Panel'
+import Scrollbar from './Scrollbar'
 import Flap from './Flap'
-import { analyze, clarityOptions, describe, type MarkKind } from './clarity'
-import ClarityBar, { type Tight } from './ClarityBar'
+import Offer from './Offer'
+import About from './About'
+import KeyHint from './KeyHint'
+import PaceNote from './PaceNote'
+import ViewToggle, { loadView, saveView, type View } from './ViewToggle'
+import { usePace } from './pace'
 
 type Sel = { anchor: number; focus: number } | null
 
@@ -41,8 +81,6 @@ interface AltState {
   items: Alternate[]
   loading: boolean
   error?: string
-  /** Showing alternates from a slightly older version of the text while fresh ones load. */
-  refreshing?: boolean
 }
 
 interface Flight {
@@ -56,19 +94,48 @@ interface Flight {
   listeners: Set<(soFar: Alternate[]) => void>
 }
 
-/** How the open word's list arrived, for the timing readout. */
+/** A sentence being recast around a word just picked. Dropped if that sentence changes first. */
+interface Rewrite {
+  id: number
+  /** The sentence with the new word in place, and roughly where it starts. */
+  sentence: string
+  at: number
+  /** The sentence before the word was swapped. */
+  before: string
+  result?: { shift: string; sentence: string }
+}
+
+/** A change to another sentence, offered because of one the writer made. */
+interface Ripple {
+  /** The changed sentence behind it. If that goes, so does the offer. */
+  cause: string
+  from: string
+  at: number
+  to: string
+  why: string
+}
+
+/** How the open word's list arrived, for the dev panel. */
 interface Timing {
   key: string
   word: string
   start: number
   source: string
-  thes?: number
   first?: number
   done?: number
   failed?: boolean
 }
 
 const fmtMs = (n: number) => (n < 1000 ? `${Math.round(n)}ms` : `${(n / 1000).toFixed(1)}s`)
+
+const describeTiming = (t: Timing) =>
+  [
+    `${t.word}: ${t.source}`,
+    t.first != null && t.done !== 0 && `first ${fmtMs(t.first)}`,
+    t.done == null ? 'waiting' : t.failed ? `failed after ${fmtMs(t.done)}` : t.done > 0 && `all ${fmtMs(t.done)}`,
+  ]
+    .filter(Boolean)
+    .join(' · ')
 
 const MAX_PREFETCH = 3
 
@@ -86,15 +153,23 @@ const isAbort = (e: unknown) => e instanceof DOMException && e.name === 'AbortEr
 const FINISHED = /[.!?…]["'”’)\]]*\s*$/
 
 interface ReadState {
-  data: Readback | null
-  /** The text this readback describes. */
+  edits: RuleEdit[]
+  /** The text these edits belong to. */
   forText?: string
 }
 
-// A test sentence that exercises the minimal rewrite: swap "old" for "faded"
-// and "An" has to become "A"; swap "letter" for "letters" and "is" has to
-// become "are". It ends in a period, so the check and fetching ahead run.
-const SAMPLE = 'An old letter she never sent is still waiting in the drawer.'
+const RULES: { rule: Rule; label: string }[] = [
+  { rule: 'mistakes', label: 'Spelling and grammar' },
+  { rule: 'filler', label: 'Filler words' },
+  { rule: 'plain', label: 'Plainer words' },
+  { rule: 'repeats', label: 'Repeated words' },
+]
+
+// The first-run text explains the app and gives the check something to fix. The
+// four mistakes are deliberate: chosing, speling, too, diffrent. It ends in a
+// period, so the check and fetching ahead run.
+const SAMPLE =
+  "This is a tool for chosing the right words. It has already spotted the speling mistakes in this paragraph, so click the red icon at the top right too fix them. Then select any word and press the down arrow to try diffrent ones. When you're ready, delete all this and write your own."
 const HINTED = 'sentence:hinted'
 
 const loadHinted = () => {
@@ -102,16 +177,6 @@ const loadHinted = () => {
     return localStorage.getItem(HINTED) === '1'
   } catch {
     return false
-  }
-}
-
-const CLARITY = 'sentence:clarity'
-
-const loadClarity = () => {
-  try {
-    return localStorage.getItem(CLARITY) !== '0'
-  } catch {
-    return true
   }
 }
 
@@ -185,45 +250,63 @@ function changedWords(prev: Tok[], next: Tok[]): Map<string, string> {
 
 export default function App() {
   const [padState, setPadState] = useState<Pads>(() => loadPads(() => tokenize(SAMPLE)))
+  // Development only: stand-in drafts, for seeing the menu at other sizes.
+  const [sampleSize, setSampleSize] = useState<SampleSize>('Normal')
+  /** Development only: the first visit being replayed, and what to go back to after it. */
+  const [firstRun, setFirstRun] = useState<{ id: string; back: string; hinted: boolean; view: View } | null>(null)
+  const [padSort, setPadSort] = useState(loadPadSort)
   const [toks, setToks] = useState<Tok[]>(
     () => padState.pads.find((p) => p.id === padState.current)?.toks ?? [],
   )
   const [sel, setSel] = useState<Sel>(null)
   const [checkOpen, setCheckOpen] = useState(false)
+  const [aboutOpen, setAboutOpen] = useState(false)
+  /** The pointer or keyboard focus is on this rule's fix, so the text shows it. */
+  const [tryFix, setTryFix] = useState<Rule | null>(null)
   const [alts, setAlts] = useState<AltState>({ key: '', items: [], loading: false })
   const [preview, setPreview] = useState<number | null>(null)
   const [regen, setRegen] = useState(0)
-  const [reading, setReading] = useState<ReadState>({ data: null })
+  const [reading, setReading] = useState<ReadState>({ edits: [] })
   const [flap, setFlap] = useState<Map<string, string>>(new Map())
   const [focused, setFocused] = useState(false)
   const [atEnd, setAtEnd] = useState(false)
+  /** A word or phrase is selected, so up or down would open its options. */
+  const [openable, setOpenable] = useState(false)
   const [ghost, setGhost] = useState<{ forText: string; text: string } | null>(null)
   const [hinted, setHinted] = useState(loadHinted)
   const [toast, setToast] = useState('')
+  const [copyNote, setCopyNote] = useState('')
+  const { pace, typed: trackPace, stop: stopPace } = usePace()
   const [knobs, setKnobs] = useKnobs()
-  // Thesaurus options for the open span, shown above the model's.
-  const [thes, setThes] = useState<{ key: string; items: Alternate[] }>({ key: '', items: [] })
+  const [view, setView] = useState(loadView)
+  /** The text wraps into a column, instead of running on one line that scrolls sideways. */
+  const wrap = view !== 'line'
+  const drawn = (s: string) => (wrap ? s : oneLine(s))
+  useLayoutEffect(() => setModel(knobs.model), [knobs.model])
   const [timing, setTiming] = useState<Timing | null>(null)
-  const [clarity, setClarity] = useState(loadClarity)
-  const [tight, setTight] = useState<Tight | null>(null)
-  const altsRef = useRef(alts)
-  altsRef.current = alts
+  const [rewrites, setRewrites] = useState<Rewrite[]>([])
+  const [ripples, setRipples] = useState<Ripple[]>([])
+  const rewriteCtrls = useRef(new Map<number, AbortController>())
+  const rewriteId = useRef(0)
 
   const cache = useRef(new Map<string, Alternate[]>())
-  const loose = useRef(new Map<string, Alternate[]>())
+  const loose = useRef(new Map<string, { text: string; items: Alternate[] }>())
   const inflight = useRef(new Map<string, Flight>())
   const completions = useRef(new Map<string, string>())
   const lastDir = useRef<1 | -1>(1)
-  const previewRef = useRef<number | null>(null)
   const past = useRef<Tok[][]>([])
   const future = useRef<Tok[][]>([])
   const lastTyped = useRef(0)
   const lastRead = useRef('')
   const dragging = useRef(false)
   const areaRef = useRef<HTMLTextAreaElement>(null)
+  const endRef = useRef<HTMLSpanElement>(null)
+  const stageRef = useRef<HTMLElement>(null)
   const pendingCaret = useRef<number | null>(null)
 
   const text = useMemo(() => toText(toks), [toks])
+  // The draft as it was when opened, to tell whether it has been edited since.
+  const openedText = useRef(text)
   const words = useMemo(() => wordIndices(toks), [toks])
   const range: [number, number] | null =
     sel && words.length
@@ -241,45 +324,45 @@ export default function App() {
   const altKey = range ? keyFor(toks, tokA, tokB) : ''
   const panelOpen = !!range
   const finished = FINISHED.test(text)
-  const report = useMemo(() => analyze(toks), [toks])
-  const tightNow = tight && tight.forText === text ? tight : null
-  // Plainer wordings for the open span (a cut for an adverb, the plain form of
-  // a wordy phrase), shown first in the list.
-  const clarityItems = useMemo(
-    (): Alternate[] => (clarity && tokA >= 0 ? clarityOptions(toks, report, tokA, tokB) : []),
-    [clarity, toks, report, tokA, tokB],
-  )
-  const modelItems = alts.key === altKey ? alts.items : []
-  const thesItems = thes.key === altKey ? thes.items : []
-  // Thesaurus words stay on top once shown; model options follow, so arriving
-  // options never push the ones under the pointer around.
-  const rawItems = useMemo(() => {
-    if (!thesItems.length && !clarityItems.length) return modelItems
-    const seen = new Set<string>()
-    return [...clarityItems, ...thesItems, ...modelItems].filter((a) => {
-      const k = a.text.toLowerCase()
-      if (seen.has(k)) return false
-      seen.add(k)
-      return true
-    })
-  }, [clarityItems, thesItems, modelItems])
-  // Check every option against the text as it stands, and only offer the ones
-  // that apply cleanly.
+  const altsLoading = alts.key !== altKey || alts.loading
+  const altsError = alts.key === altKey ? alts.error : undefined
+  // The replacements that apply cleanly to the text as it stands.
   const fitted = useMemo(() => {
     const out: { item: Alternate; next: Tok[] }[] = []
-    if (tokA < 0) return out
-    for (const item of rawItems) {
-      // A plainer wording replaces its whole phrase, whichever word is open.
-      const next =
-        item.nuance === 'clarity' && item.full ? applyWhole(toks, item.full) : applyOption(toks, tokA, tokB, item)
+    if (tokA < 0 || alts.key !== altKey) return out
+    for (const item of alts.items) {
+      if (!item.text || out.length === knobs.options) continue
+      const next = applyOption(toks, tokA, tokB, item)
       if (next) out.push({ item, next })
     }
     return out
-  }, [rawItems, toks, tokA, tokB])
+  }, [alts, altKey, toks, tokA, tokB, knobs.options])
+  // The cut needs no model, so it's there from the moment a word opens. Once the
+  // model's version arrives, it may also repair the words around the gap.
+  const cutNext = useMemo(() => {
+    if (tokA < 0) return null
+    const repaired = alts.key === altKey && alts.items.find((a) => !a.text && a.full)
+    return (repaired && applyOption(toks, tokA, tokB, repaired)) || cutSpan(toks, tokA, tokB)
+  }, [alts, altKey, toks, tokA, tokB])
+  /** The text with row i of the list applied. */
+  const nextFor = (i: number) => (i === CUT ? cutNext : fitted[i]?.next)
   const items = useMemo(() => fitted.map((f) => f.item), [fitted])
-  const altsLoading = alts.key !== altKey || alts.loading
-  previewRef.current = preview
-  const ghostText = ghost && ghost.forText === text && focused && atEnd && !range ? ghost.text : ''
+  const rewriting = useMemo(
+    () => rewrites.map((r) => locate(toks, r.sentence, r.at)).filter((r) => r !== null),
+    [rewrites, toks],
+  )
+  // Offers still true to the text, each with the sentence it would replace. An
+  // accepted one no longer matches, so undoing it brings the offer back.
+  const offers = useMemo(
+    () =>
+      (knobs.ripple ? ripples : []).flatMap((r) => {
+        const where = text.includes(r.cause) ? locate(toks, r.from, r.at) : null
+        return where ? [{ ...r, where, ripple: r }] : []
+      }),
+    [knobs.ripple, ripples, toks, text],
+  )
+  const offer = !range && !rewrites.length ? offers[0] : undefined
+  const ghostText = knobs.complete && ghost && ghost.forText === text && focused && atEnd && !range ? ghost.text : ''
 
   /**
    * Get alternates for tokens a..b of t. Cached results return at once, and a
@@ -297,7 +380,10 @@ export default function App() {
     const hit = cache.current.get(key)
     if (hit) return Promise.resolve(hit)
     const flying = inflight.current.get(key)
-    if (flying) {
+    // A batch takes a few times longer than one word, so an opened word gets its
+    // own request too, and whichever answers first is used.
+    const batch = flying?.batch && !prefetch ? flying.promise : null
+    if (flying && !batch) {
       if (!prefetch) flying.prefetch = false
       return flying.promise
     }
@@ -308,7 +394,12 @@ export default function App() {
     }
     const ctrl = new AbortController()
     const lk = looseFor(t, a, b)
-    const body = { text: markedText(t, a, b), span: spanText(t, a, b), tried: [...(t[a].past ?? [])] }
+    const body = {
+      text: markedText(t, a, b),
+      span: spanText(t, a, b),
+      tried: [...(t[a].past ?? [])],
+      count: knobs.options,
+    }
     const flight: Flight = { promise: Promise.resolve([]), ctrl, prefetch, partial: [], listeners: new Set() }
     const request = knobs.stream
       ? streamAlternates(
@@ -320,10 +411,22 @@ export default function App() {
           ctrl.signal,
         )
       : requestAlternates(body, ctrl.signal)
-    flight.promise = request
+    const soonest = batch
+      ? Promise.any([
+          request,
+          batch.then((res) => {
+            if (flight.partial.length) return request // already showing; don't swap the list
+            ctrl.abort()
+            return res
+          }),
+        ]).catch((e: AggregateError) => {
+          throw e.errors[0]
+        })
+      : request
+    flight.promise = soonest
       .then((res) => {
         cache.current.set(key, res)
-        loose.current.set(lk, res)
+        loose.current.set(lk, { text: toText(t), items: res })
         return res
       })
       .finally(() => {
@@ -350,7 +453,7 @@ export default function App() {
     if (targets.length < 2) return
     const ctrl = new AbortController()
     const ranges = targets.map((i) => ({ start: offsetOf(t, i), end: offsetOf(t, i) + t[i].t.length }))
-    const batch = requestBatch({ text: toText(t), targets: ranges, count: knobs.batchCount }, ctrl.signal)
+    const batch = requestBatch({ text: toText(t), targets: ranges, count: knobs.options }, ctrl.signal)
     targets.forEach((i, n) => {
       const key = keyFor(t, i, i)
       const flight: Flight = {
@@ -359,13 +462,16 @@ export default function App() {
             const hit = res.find((w) => w.start === ranges[n].start)
             if (hit?.options.length) return hit.options.map((o) => ({ text: o }))
             return requestAlternates(
-              { text: markedText(t, i, i), span: spanText(t, i, i), tried: [...(t[i].past ?? [])] },
+              { text: markedText(t, i, i), span: spanText(t, i, i), tried: [...(t[i].past ?? [])], count: knobs.options },
               ctrl.signal,
             )
           })
           .then((res) => {
+            // The word was opened and answered on its own first. Keep that list.
+            const own = cache.current.get(key)
+            if (own) return own
             cache.current.set(key, res)
-            loose.current.set(looseFor(t, i, i), res)
+            loose.current.set(looseFor(t, i, i), { text: toText(t), items: res })
             return res
           })
           .finally(() => {
@@ -396,7 +502,7 @@ export default function App() {
   }
 
   const onHover = (x: number, y: number) => {
-    if (!knobs.hover) return
+    if (!knobs.hover || !knobs.lists) return
     const id = wordAtPoint(x, y)
     if (id === hoverId.current) return
     hoverId.current = id
@@ -431,7 +537,14 @@ export default function App() {
       }
     })
   }, [toks])
-  useEffect(() => savePads(padState), [padState])
+  useEffect(() => {
+    if (!firstRun) return savePads(padState)
+    // The replayed first visit is never saved among the real drafts.
+    const { pads, current } = padState
+    savePads({ pads: pads.filter((p) => p.id !== firstRun.id), current: current === firstRun.id ? firstRun.back : current })
+  }, [padState, firstRun])
+  useEffect(() => savePadSort(padSort), [padSort])
+  const orderedPads = useMemo(() => sortPads(padState.pads, padSort), [padState.pads, padSort])
 
   // The first time a word is opened, the hint has done its job.
   useEffect(() => {
@@ -447,7 +560,7 @@ export default function App() {
   // Fetch alternates for the selected span.
   useEffect(() => {
     setPreview(null)
-    if (!altKey) return setTiming(null)
+    if (!altKey) return
     const key = altKey
     const start = performance.now()
     const mark = (patch: Partial<Timing>) => setTiming((s) => (s && s.key === key ? { ...s, ...patch } : s))
@@ -463,29 +576,22 @@ export default function App() {
     const flying = inflight.current.get(key)
     setTiming({
       ...timingBase,
-      source: flying ? (flying.batch ? 'sentence prefetch in flight' : 'prefetch in flight') : knobs.stream ? 'stream' : 'request',
+      source: flying ? (flying.batch ? 'its own request, racing the prefetch' : 'prefetch in flight') : knobs.stream ? 'stream' : 'request',
     })
-    // Same words in the same slot from a slightly older text: show those now,
-    // and swap in fresh ones when they arrive (unless the writer is mid-try).
-    const stale = loose.current.get(looseFor(toks, tokA, tokB))
-    setAlts({ key, items: stale ?? [], loading: !stale, refreshing: !!stale })
-    if (stale) mark({ first: 0 })
-    let live = true
-    const ctrl = new AbortController()
-
-    // Thesaurus words, only when nothing is on screen yet.
-    if (knobs.thesaurus && !stale && !flying?.partial.length) {
-      const left = tokA > 0 ? toks.slice(0, tokA).filter((t) => t.k === 'w').pop()?.t ?? '' : ''
-      const right = toks.slice(tokB + 1).find((t) => t.k === 'w')?.t ?? ''
-      thesaurus(spanText(toks, tokA, tokB), left, right, ctrl.signal).then((items) => {
-        if (!live || !items.length) return
-        // Too late to go on top without moving things: the model already answered.
-        const now = altsRef.current
-        if (now.key === key && now.items.length) return
-        setThes({ key, items })
-        setTiming((t) => (t && t.key === key ? { ...t, thes: since(), first: t.first ?? since() } : t))
-      })
+    // Options for these words from an earlier version of the text: use them as
+    // they are, so the list never changes while it's open. Fresh ones load
+    // quietly for the next time. The repaired sentences only hold for the exact
+    // text they were written for.
+    const earlier = loose.current.get(looseFor(toks, tokA, tokB))
+    if (earlier) {
+      const usable = earlier.text === text ? earlier.items : earlier.items.map(({ full: _, ...a }) => a)
+      setAlts({ key, items: usable, loading: false })
+      setTiming({ ...timingBase, source: 'earlier list', first: 0, done: 0 })
+      const timer = setTimeout(() => fetchAlts(toks, tokA, tokB, true, true)?.catch(() => {}), 200)
+      return () => clearTimeout(timer)
     }
+    setAlts({ key, items: [], loading: true })
+    let live = true
 
     const go = () => {
       const promise = fetchAlts(toks, tokA, tokB, false)
@@ -493,7 +599,7 @@ export default function App() {
       const onPartial = (soFar: Alternate[]) => {
         if (!live || !soFar.length) return
         setTiming((t) => (t && t.key === key && t.first == null ? { ...t, first: since() } : t))
-        setAlts((s) => (s.key !== key || (s.refreshing && previewRef.current != null) ? s : { key, items: soFar, loading: true }))
+        setAlts((s) => (s.key !== key ? s : { key, items: soFar, loading: true }))
       }
       if (flight) {
         flight.listeners.add(onPartial)
@@ -504,18 +610,14 @@ export default function App() {
           if (!live) return
           mark({ done: since() })
           setTiming((t) => (t && t.key === key && t.first == null ? { ...t, first: t.done } : t))
-          setAlts((s) => {
-            if (s.key !== key) return s
-            if (s.refreshing && previewRef.current != null) return { ...s, refreshing: false }
-            return { key, items: res, loading: false }
-          })
+          setAlts((s) => (s.key !== key ? s : { key, items: res, loading: false }))
         })
         .catch((e) => {
           if (!live || isAbort(e)) return
           mark({ done: since(), failed: true })
           setAlts((s) => {
             if (s.key !== key) return s
-            if (s.items.length) return { ...s, loading: false, refreshing: false }
+            if (s.items.length) return { ...s, loading: false }
             return { key, items: [], loading: false, error: errText(e) }
           })
         })
@@ -524,20 +626,28 @@ export default function App() {
     // Already on its way (prefetched)? Attach now. Otherwise wait a beat, so
     // sweeping across words with the arrow keys doesn't fire a request per word.
     let detach: (() => void) | undefined
-    const timer = flying ? ((detach = go()), null) : setTimeout(() => (detach = go()), 200)
+    const timer = flying && !flying.batch ? ((detach = go()), null) : setTimeout(() => (detach = go()), 200)
     return () => {
       live = false
-      ctrl.abort()
       detach?.()
       if (timer) clearTimeout(timer)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [altKey, regen])
 
+  // Development only: log how long the open word took to show something.
+  const logged = useRef('')
+  useEffect(() => {
+    if (!import.meta.env.DEV || timing?.first == null || logged.current === `${timing.key}${timing.start}`) return
+    logged.current = `${timing.key}${timing.start}`
+    import.meta.hot?.send('sentence:open', { model: knobs.model, ms: Math.round(timing.first), source: timing.source })
+  }, [timing, knobs.model])
+
   // Fetch ahead: the words the writer is likely to open next. While a sentence
   // is still being written this waits, so typing doesn't fire requests.
   useEffect(() => {
-    if (!words.length) return
+    // A rewrite is about to change the text, so options for it would be wasted.
+    if (!knobs.lists || !words.length || rewrites.length) return
     // Whole-sentence prefetch: when the sentence looks done, or after a pause.
     if (!range && knobs.batch) {
       const timer = setTimeout(() => fetchBatch(toks), finished ? 600 : 2500)
@@ -579,17 +689,17 @@ export default function App() {
     )
     return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ctx, range?.[0], range?.[1], finished, knobs.batch])
+  }, [ctx, range?.[0], range?.[1], finished, knobs.lists, knobs.batch, knobs.options, knobs.model, !!rewrites.length])
 
-  // Check the text for a mechanical problem once it looks finished.
+  // Look for mistakes and loose wording once it looks finished.
   useEffect(() => {
-    if (!text.trim() || (!finished && !range) || lastRead.current === text) return
+    if (!knobs.check || rewrites.length || !text.trim() || (!finished && !range) || lastRead.current === text) return
     const ctrl = new AbortController()
     const timer = setTimeout(async () => {
       try {
-        const data = await requestReadback({ text }, ctrl.signal)
+        const edits = await requestReadback({ text }, ctrl.signal)
         lastRead.current = text
-        setReading({ data, forText: text })
+        setReading({ edits, forText: text })
       } catch {
         /* a missed check is fine; the next edit tries again */
       }
@@ -599,12 +709,12 @@ export default function App() {
       ctrl.abort()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [text, finished, !!range])
+  }, [text, finished, !!range, !!rewrites.length, knobs.check])
 
   // Tab completion: when the caret rests at the end of the text, ask for the
   // next few words and show them faintly after it.
   useEffect(() => {
-    if (!focused || !atEnd || range || !text.trim() || ghost?.forText === text) return
+    if (!knobs.complete || !focused || !atEnd || range || !text.trim() || ghost?.forText === text) return
     const hit = completions.current.get(text)
     if (hit != null) {
       setGhost({ forText: text, text: hit })
@@ -625,11 +735,27 @@ export default function App() {
       ctrl.abort()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [text, focused, atEnd, !!range])
+  }, [text, focused, atEnd, !!range, knobs.complete])
 
-  // A new problem (or none) starts with the check folded away.
-  const issue = reading.data?.issue && reading.forText === text ? reading.data.issue : ''
-  useEffect(() => setCheckOpen(false), [issue])
+  const found = useMemo(
+    () =>
+      knobs.check && reading.forText === text
+        ? // Words picked by hand are only touched to correct them.
+          reading.edits.filter((e) => e.rule === 'mistakes' || !touchesKept(toks, e))
+        : [],
+    [knobs.check, reading, text, toks],
+  )
+  const rules = RULES.flatMap((r) => {
+    const count = found.filter((e) => e.rule === r.rule).length
+    return count ? [{ ...r, count }] : []
+  })
+  const summary = rules.map((r) => `${r.label.toLowerCase()} ${r.count}`).join(', ')
+  // The check folds away once nothing is left, so the next one starts closed.
+  useEffect(() => {
+    if (found.length) return
+    setCheckOpen(false)
+    setTryFix(null)
+  }, [found.length])
 
   // Clear the flip markers once the animation has had time to run.
   useEffect(() => {
@@ -645,9 +771,15 @@ export default function App() {
   }, [toast])
 
   useEffect(() => {
+    if (!copyNote) return
+    const t = setTimeout(() => setCopyNote(''), 1800)
+    return () => clearTimeout(t)
+  }, [copyNote])
+
+  useEffect(() => {
     const up = () => (dragging.current = false)
     // React only reports a selection when the mouse comes up. Follow it live,
-    // so the highlight tracks a drag across words.
+    // so an open word closes as soon as a drag leaves it.
     const change = () => {
       if (document.activeElement === areaRef.current) readSelectionRef.current()
     }
@@ -676,7 +808,22 @@ export default function App() {
     const [a, b] = charRange(toks, sel)
     if (el.selectionStart !== a || el.selectionEnd !== b)
       el.setSelectionRange(a, b, sel.focus < sel.anchor ? 'backward' : 'forward')
-  }, [sel, toks, words.length])
+  }, [sel, toks, words.length, view])
+
+  // Keep the end of the line in view while writing there. Its scroll margin
+  // leaves room for the suggested words.
+  useLayoutEffect(() => {
+    if (atEnd && !range) endRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [text, atEnd, !!range, view])
+
+  // Scrolling locks while a word is open, which hides the scrollbars. Note
+  // their size beforehand so padding can fill in and the text stays put.
+  useLayoutEffect(() => {
+    const el = stageRef.current
+    if (!el || range) return
+    el.style.setProperty('--bar-x', `${el.offsetWidth - el.clientWidth}px`)
+    el.style.setProperty('--bar-y', `${el.offsetHeight - el.clientHeight}px`)
+  }, [text, !!range, view])
 
   // Ready to write on arrival: focus the text with the caret at the end.
   useEffect(() => {
@@ -701,6 +848,106 @@ export default function App() {
   const caretAfterChange = (prev: Tok[], next: Tok[]) => {
     const { endB } = diffRegion(prev, next)
     pendingCaret.current = offsetOf(next, endB)
+  }
+
+  /** Swap one sentence for another in place, leaving the caret by the word it was on. */
+  const swapSentence = (where: Range, sentence: string) => {
+    const next = replaceRange(toks, where, sentence)
+    const caret = areaRef.current?.selectionEnd ?? text.length
+    const from = offsetOf(toks, where[0])
+    const to = offsetOf(toks, where[1])
+    if (caret <= from) pendingCaret.current = caret
+    else if (caret >= to) pendingCaret.current = caret + toText(next).length - text.length
+    else {
+      const on = toks[words[wordAt(toks, caret)]]
+      const i = next.findIndex((t) => t.id === on?.id)
+      pendingCaret.current = i < 0 ? from + sentence.length : offsetOf(next, i) + next[i].t.length
+    }
+    update(next, true)
+    return next
+  }
+
+  // ---- the change moves outward ------------------------------------------
+
+  /** Recast the sentence around the words at `picked`, just put in place in `next`. */
+  const startRewrite = (next: Tok[], picked: Range, was: string, before: string) => {
+    if (!knobs.ripple) return
+    const [a, b] = [picked[0], picked[1] - 1]
+    const inside = sentenceRanges(next).filter(([s, e]) => s <= b && e > a)
+    if (!inside.length) return
+    const [s, e] = [inside[0][0], inside[inside.length - 1][1]]
+    // Nothing to recast when the picked words are the whole sentence.
+    if (!next.slice(s, e).some((t, i) => t.k === 'w' && (s + i < a || s + i > b))) return
+    const now = spanText(next, a, b)
+    // Earlier picks only, so one right beside the new words isn't tied to them.
+    const keep = keptPhrases(next.slice(s, e).map((t, i) => (s + i >= a && s + i <= b ? { ...t, kept: false } : t)))
+    const id = ++rewriteId.current
+    const ctrl = new AbortController()
+    rewriteCtrls.current.set(id, ctrl)
+    setRewrites((rs) => [...rs, { id, sentence: toText(next.slice(s, e)), at: offsetOf(next, s), before }])
+    requestRewrite(
+      { text: markedText(next, a, b), sentence: markedText(next.slice(s, e), a - s, b - s), was, now, keep },
+      ctrl.signal,
+    )
+      .then((result) => {
+        if (!result.sentence || !hasPhrases(result.sentence, [now, ...keep])) throw new Error('Lost a chosen word')
+        setRewrites((rs) => rs.map((r) => (r.id === id ? { ...r, result } : r)))
+      })
+      .catch((e) => {
+        setRewrites((rs) => rs.filter((r) => r.id !== id))
+        if (!isAbort(e)) setToast("Couldn't rewrite that sentence")
+      })
+      .finally(() => rewriteCtrls.current.delete(id))
+  }
+
+  /** Ask which other sentences the change reaches, and offer those, nearest first. */
+  const startSpread = (next: Tok[], cause: string, at: number, before: string, shift: string) => {
+    const ranges = sentenceRanges(next)
+    const spans = ranges.map(([a, b]) => ({ start: offsetOf(next, a), end: offsetOf(next, b) }))
+    const changed = spans.findIndex((r) => r.end > at)
+    if (changed < 0 || spans.length < 2) return
+    const whole = toText(next)
+    const keep = keptPhrases(next)
+    requestSpread({ text: whole, sentences: spans, changed, before, shift, keep })
+      .then((changes) => {
+        const found = changes
+          .filter((c) => hasPhrases(c.sentence, keptPhrases(next.slice(...ranges[c.index]))))
+          .sort((x, y) => Math.abs(x.index - changed) - Math.abs(y.index - changed))
+          .map((c) => {
+            const { start, end } = spans[c.index]
+            return { cause, from: whole.slice(start, end), at: start, to: c.sentence, why: c.why }
+          })
+        setRipples((rs) => [...rs.filter((r) => !found.some((f) => f.from === r.from)), ...found])
+      })
+      .catch(() => {
+        /* the sentence itself is done; no offers this time */
+      })
+  }
+
+  // A rewrite whose sentence has since changed is out of date.
+  useEffect(() => {
+    const stale = rewrites.filter((r) => !text.includes(r.sentence))
+    if (!stale.length) return
+    for (const r of stale) rewriteCtrls.current.get(r.id)?.abort()
+    setRewrites((rs) => rs.filter((r) => !stale.includes(r)))
+  }, [text, rewrites])
+
+  // Put a finished rewrite in place, but never under a word that's open.
+  useEffect(() => {
+    const done = rewrites.find((r) => r.result)
+    if (!done?.result || range) return
+    const where = locate(toks, done.sentence, done.at)
+    if (!where) return
+    setRewrites((rs) => rs.filter((r) => r !== done))
+    const { sentence, shift } = done.result
+    const next = sentence === done.sentence ? toks : swapSentence(where, sentence)
+    startSpread(next, sentence, offsetOf(toks, where[0]), done.before, shift)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rewrites, toks, !!range])
+
+  const skipOffer = () => offer && setRipples((rs) => rs.filter((r) => r !== offer.ripple))
+  const acceptOffer = () => {
+    if (offer) swapSentence(offer.where, offer.to)
   }
 
   const undo = () => {
@@ -734,6 +981,7 @@ export default function App() {
       future.current = []
     }
     lastTyped.current = now
+    trackPace(text, value)
     // Typed what the suggestion said? Keep the rest of it showing.
     if (ghost && ghost.forText === text && value.startsWith(text)) {
       const typed = value.slice(text.length)
@@ -751,14 +999,24 @@ export default function App() {
     return true
   }
 
-  /** Read the textarea's selection: a range over words opens them. */
+  /** The words up or down would open for a selection. A passage opens nothing. */
+  const opened = (s: number, e: number): Sel =>
+    !knobs.lists || s === e || isPassage(toks, s, e) ? null : wordsIn(toks, s, e)
+
+  /**
+   * Read the textarea's selection. Selecting never opens a word, so double and
+   * triple clicks work as usual, but moving off the open word closes it.
+   */
   const readSelection = () => {
     const el = areaRef.current
     if (!el) return
     const { selectionStart: s, selectionEnd: e, value } = el
     setAtEnd(s === e && !value.slice(e).trim())
-    const next = s === e ? null : wordsIn(toks, s, e)
-    setSel((prev) => (sameSel(prev, next) ? prev : next))
+    const next = opened(s, e)
+    setOpenable(!!next)
+    // A phrase widened to the left runs backward, so compare it in text order.
+    const inOrder = (p: NonNullable<Sel>) => ({ anchor: Math.min(p.anchor, p.focus), focus: Math.max(p.anchor, p.focus) })
+    setSel((prev) => (prev && sameSel(inOrder(prev), next) ? prev : null))
   }
 
   const readSelectionRef = useRef(readSelection)
@@ -795,30 +1053,48 @@ export default function App() {
     }
     const s = { anchor: r[0], focus: r[1] }
     if (carry) {
-      // Show the rest of the list right away while fresh options load for the
-      // new wording. Each option still carries its full text, and is checked
-      // again against the new text before it's offered.
+      // Reopening the word offers the rest of the list, led by what it replaced.
+      // Each option still carries its full text, and is checked again against
+      // the new text before it's offered.
       const now = spanText(next, nw[s.anchor], nw[s.focus])
-      const others = carry.filter((a) => a.text !== now && a.text !== before && a.nuance !== 'previous')
+      const others = carry.filter((a) => a.text && a.text !== now && a.text !== before && a.nuance !== 'previous')
       const list = [{ text: before, full: text, nuance: 'previous' }, ...others]
-      loose.current.set(looseFor(next, nw[s.anchor], nw[s.focus]), list)
+      loose.current.set(looseFor(next, nw[s.anchor], nw[s.focus]), { text: toText(next), items: list })
     }
     setSel(s)
     return { sel: s, n: nw.length }
   }
 
-  // Prefer a small, local repair (see applyText) so word history survives. If
-  // the suggested fix is bigger than that, still offer it, applied as a whole.
-  const fixNext = useMemo(() => {
-    const fixed = reading.data?.fixed
-    if (!fixed || reading.forText !== text) return null
-    return applyText(toks, fixed) ?? applyWhole(toks, fixed)
-  }, [reading, text, toks])
+  const fixShown = useMemo(() => {
+    const changes = checkOpen ? found.filter((e) => e.rule === tryFix) : []
+    return changes.length ? edits(toks, applyEdits(toks, changes)) : null
+  }, [tryFix, checkOpen, found, toks])
 
-  const applyFix = () => {
-    if (!fixNext) return
-    caretAfterChange(toks, fixNext)
-    update(fixNext, true)
+  // On one long line every change can be out of view. If so, go to the first.
+  useEffect(() => {
+    const stage = stageRef.current?.getBoundingClientRect()
+    if (!fixShown || !stage) return
+    const changes = [...document.querySelectorAll('.mirror .pv')]
+    const seen = changes.some((el) => {
+      const r = el.getBoundingClientRect()
+      return r.right > stage.left && r.left < stage.right && r.bottom > stage.top && r.top < stage.bottom
+    })
+    if (!seen) changes[0]?.scrollIntoView({ block: 'center', inline: 'center', behavior: knobs.motion ? 'smooth' : 'auto' })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fixShown])
+
+  const applyFix = (rule: Rule) => {
+    const changes = found.filter((e) => e.rule === rule)
+    if (!changes.length) return
+    const next = applyEdits(toks, changes)
+    caretAfterChange(toks, next)
+    // Showing the fix already flipped it into place.
+    update(next, !fixShown)
+    // The other rules' edits still hold, so keep them instead of checking again.
+    const forText = toText(next)
+    lastRead.current = forText
+    setReading({ edits: shiftEdits(found.filter((e) => e.rule !== rule), changes), forText })
+    setTryFix(null)
     setSel(null)
   }
 
@@ -831,22 +1107,50 @@ export default function App() {
     setRegen((x) => x + 1)
   }
 
+  /** Lists already loaded came from the old model or number of options, so a change starts over. */
+  const changeKnobs = (patch: Partial<Knobs>) => {
+    const { options = knobs.options, model = knobs.model } = patch
+    if (options !== knobs.options || model !== knobs.model) {
+      completions.current.clear()
+      for (const f of inflight.current.values()) f.ctrl.abort()
+      inflight.current.clear()
+      cache.current.clear()
+      loose.current.clear()
+      setRegen((x) => x + 1)
+    }
+    if (patch.lists === false && range) release()
+    if (patch.ripple === false) {
+      for (const c of rewriteCtrls.current.values()) c.abort()
+      setRewrites([])
+    }
+    setKnobs(patch)
+  }
+
   // Trying an option already flipped it into place, so keeping it doesn't
   // flip again. Picking one without trying it first does.
   const commit = (i: number) => {
-    const f = fitted[i]
-    if (!f) return { sel, n: words.length }
-    return applyNext(f.next, items, preview !== i)
+    const next = nextFor(i)
+    if (!next) return { sel, n: words.length }
+    // A cut word's options don't belong to whichever word is left in its place.
+    if (i === CUT) return applyNext(next, undefined, preview !== i)
+    // The picked words, or whatever changed if an echo of a neighbor was trimmed.
+    const d = diffRegion(toks, next)
+    const picked = locate(next, fitted[i].item.text, offsetOf(toks, tokA)) ?? [d.p, d.endB]
+    const marked = next.map((t, j) => (j >= picked[0] && j < picked[1] && t.k === 'w' ? { ...t, kept: true } : t))
+    const inside = sentenceRanges(toks).filter(([s, e]) => s <= tokB && e > tokA)
+    if (inside.length && picked[1] > picked[0])
+      startRewrite(marked, picked, selText, toText(toks.slice(inside[0][0], inside[inside.length - 1][1])))
+    return applyNext(marked, items, preview !== i)
   }
 
   // Picking an option (click or Enter) keeps it and closes the list, with the
   // caret right after the change. The rest of the list is still remembered, so
   // reopening the word offers it again at once.
   const keep = (i: number) => {
-    const f = fitted[i]
-    if (!f) return
+    const next = nextFor(i)
+    if (!next) return
     commit(i)
-    caretAfterChange(toks, f.next)
+    caretAfterChange(toks, next)
     setSel(null)
   }
 
@@ -854,13 +1158,16 @@ export default function App() {
 
   /** Show another pad's text, with a fresh undo history and the caret at its end. */
   const showPad = (next: Tok[]) => {
+    stopPace()
     setSel(null)
     setPreview(null)
     setGhost(null)
     setFlap(new Map())
+    setRipples([])
     past.current = []
     future.current = []
-    pendingCaret.current = toText(next).length
+    openedText.current = toText(next)
+    pendingCaret.current = openedText.current.length
     setToks(next)
     areaRef.current?.focus()
   }
@@ -882,23 +1189,55 @@ export default function App() {
   /** Save this pad (it already is) and start a blank one. */
   const newPad = () => {
     if (!text.trim()) return areaRef.current?.focus()
+    const edited = text !== openedText.current
     const pad = blankPad()
     setPadState((s) => ({ current: pad.id, pads: [pad, ...s.pads] }))
     showPad([])
-    setToast('Saved')
+    if (edited) setToast('Saved')
+  }
+
+  /** Open a ready-made text as its own pad, or go back to it if it's there unedited. */
+  const prefill = (value: string) => {
+    const same = padState.pads.find((p) => toText(p.toks) === value)
+    if (same) return openPad(same.id)
+    const pad = blankPad(tokenize(value))
+    setPadState((s) => ({ current: pad.id, pads: [pad, ...s.pads.filter((p) => !isBlank(p))] }))
+    showPad(pad.toks)
+  }
+
+  /** Development only: show what a new visitor sees, or put everything back. */
+  const toggleFirstRun = () => {
+    setCheckOpen(false)
+    if (!firstRun) {
+      const pad = blankPad(tokenize(SAMPLE))
+      setFirstRun({ id: pad.id, back: padState.current, hinted, view })
+      setPadState((s) => ({ current: pad.id, pads: [pad, ...s.pads] }))
+      setHinted(false)
+      setView('wrap')
+      return showPad(pad.toks)
+    }
+    const rest = padState.pads.filter((p) => p.id !== firstRun.id)
+    setFirstRun(null)
+    setHinted(firstRun.hinted)
+    setView(firstRun.view)
+    saveView(firstRun.view)
+    if (padState.current !== firstRun.id) return setPadState((s) => ({ ...s, pads: rest }))
+    const next = rest.find((p) => p.id === firstRun.back) ?? rest[0] ?? blankPad()
+    setPadState({ current: next.id, pads: rest.length ? rest : [next] })
+    showPad(next.toks)
   }
 
   const deletePad = (id: string) => {
     const rest = padState.pads.filter((p) => p.id !== id)
     if (id !== padState.current) return setPadState((s) => ({ ...s, pads: rest }))
-    const next = rest.find((p) => !isBlank(p)) ?? blankPad()
+    const next = sortPads(rest, padSort).find((p) => !isBlank(p)) ?? blankPad()
     setPadState({ current: next.id, pads: rest.some((p) => p.id === next.id) ? rest : [next, ...rest] })
     showPad(next.toks)
   }
 
-  /** Step to the next newer (-1) or older (+1) pad. */
+  /** Step to the pad above (-1) or below (+1) in the menu's order. */
   const flipPad = (dir: 1 | -1) => {
-    const list = padState.pads.filter((p) => !isBlank(p) || p.id === padState.current)
+    const list = orderedPads.filter((p) => !isBlank(p) || p.id === padState.current)
     const at = list.findIndex((p) => p.id === padState.current)
     const target = list[at + dir]
     if (target) openPad(target.id)
@@ -907,63 +1246,26 @@ export default function App() {
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(text)
-      setToast('Copied')
+      setCopyNote('Copied')
     } catch {
-      setToast('Copy failed')
+      setCopyNote('Copy failed')
     }
   }
 
-  // ---- clarity -----------------------------------------------------------
-
-  const toggleClarity = () => {
-    const on = !clarity
-    setClarity(on)
-    try {
-      localStorage.setItem(CLARITY, on ? '1' : '0')
-    } catch {
-      /* storage unavailable */
-    }
+  const changeView = (next: View) => {
+    // Line breaks are drawn differently on one line, which resets the textarea's caret.
+    pendingCaret.current = areaRef.current?.selectionEnd ?? null
+    setView(next)
+    saveView(next)
   }
 
-  /** Open the next marked phrase of a kind, after the open one, wrapping around. */
-  const pickMark = (kind: MarkKind) => {
-    const list = report.marks.filter((m) => m.kind === kind).sort((x, y) => x.a - y.a)
-    const m = list.find((m) => m.a > tokA) ?? list[0]
-    const r = m && wordRange(toks, m.a, m.b + 1)
-    if (!r) return
-    areaRef.current?.focus()
-    setPreview(null)
-    setSel({ anchor: r[0], focus: r[1] })
-  }
-
-  const tightCtrl = useRef<AbortController | null>(null)
-  const tighten = async () => {
-    const forText = text
-    tightCtrl.current?.abort()
-    const ctrl = new AbortController()
-    tightCtrl.current = ctrl
-    setTight({ forText, loading: true })
-    try {
-      const res = await requestTighten({ text: forText, flags: describe(toks, report) }, ctrl.signal)
-      if (!res.text) {
-        setTight(null)
-        setToast('Already tight')
-        return
-      }
-      const after = analyze(tokenize(res.text))
-      setTight({ forText, loading: false, text: res.text, note: res.note, after })
-    } catch (e) {
-      if (!isAbort(e)) setTight({ forText, loading: false, error: errText(e) })
-    }
-  }
-
-  const applyTight = () => {
-    const next = tightNow?.text ? applyWhole(toks, tightNow.text) : null
-    setTight(null)
-    if (!next) return
-    caretAfterChange(toks, next)
-    update(next, true)
-    setSel(null)
+  // On one line the textarea holds spaces for line breaks, so put the real ones back.
+  const onCopyOrCut = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const { selectionStart: from, selectionEnd: to } = e.currentTarget
+    if (!text.slice(from, to).includes('\n')) return
+    e.preventDefault()
+    e.clipboardData.setData('text/plain', text.slice(from, to))
+    if (e.type === 'cut') document.execCommand('delete')
   }
 
   // ---- keyboard ----------------------------------------------------------
@@ -987,19 +1289,43 @@ export default function App() {
     if (mod || e.altKey) return
 
     if (!range) {
+      if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !e.shiftKey) {
+        // With a word or phrase selected, up or down opens its list.
+        const s = opened(e.currentTarget.selectionStart, e.currentTarget.selectionEnd)
+        if (!s) return
+        e.preventDefault()
+        return setSel(s)
+      }
+      if (wrap && e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+        // Enter after a bullet starts the next one. On an empty bullet it ends the list.
+        const el = e.currentTarget
+        const { selectionStart: from, selectionEnd: to } = el
+        const start = from ? text.lastIndexOf('\n', from - 1) + 1 : 0
+        const mark = text.slice(start, from).match(BULLET)?.[0]
+        if (!mark) return
+        e.preventDefault()
+        const empty = from === to && !text.slice(start + mark.length).split('\n')[0].trim()
+        if (empty) {
+          el.setSelectionRange(start, from)
+          document.execCommand('delete')
+        } else document.execCommand('insertText', false, `\n${mark}`)
+        return
+      }
       if (e.key === 'Tab' && ghostText) {
         e.preventDefault()
         acceptGhost()
+      } else if (e.key === 'Tab' && offer && !e.shiftKey) {
+        e.preventDefault()
+        acceptOffer()
       } else if (e.key === 'Escape') {
         e.preventDefault()
+        const { selectionStart: from, selectionEnd: to } = e.currentTarget
+        if (from !== to) return e.currentTarget.setSelectionRange(to, to)
         if (ghostText) return setGhost(null)
-        // Esc with a bare caret opens the word it sits in, or the whole
-        // marked phrase it belongs to.
-        const pos = wordAt(toks, e.currentTarget.selectionStart)
-        if (pos < 0) return
-        const m = clarity ? report.marks.find((m) => m.a <= words[pos] && words[pos] <= m.b) : undefined
-        const r = m && m.a !== m.b ? wordRange(toks, m.a, m.b + 1) : null
-        setSel(r ? { anchor: r[0], focus: r[1] } : { anchor: pos, focus: pos })
+        if (offer) return skipOffer()
+        // Esc with a bare caret opens the word it sits in.
+        const pos = knobs.lists ? wordAt(toks, from) : -1
+        if (pos >= 0) setSel({ anchor: pos, focus: pos })
       }
       return
     }
@@ -1026,19 +1352,15 @@ export default function App() {
         return move(1)
       case 'ArrowLeft':
         return move(-1)
-      // Up and down cycle one loop: the original, then each alternative, then
-      // back to the original. Neither key ever dead-ends.
+      // Up and down cycle one loop: the original, each alternative, the cut,
+      // then back to the original. Neither key ever dead-ends, and up from the
+      // original always lands on the cut, even while the rest load.
       case 'ArrowDown':
       case 'ArrowUp': {
         e.preventDefault()
-        const len = items.length
-        if (!len) return
+        const loop = [null, ...items.map((_, i) => i), CUT]
         const step = e.key === 'ArrowDown' ? 1 : -1
-        return setPreview((p) => {
-          const at = p == null ? len : p // the original sits at index len
-          const next = (at + step + len + 1) % (len + 1)
-          return next === len ? null : next
-        })
+        return setPreview((p) => loop[(loop.indexOf(p) + step + loop.length) % loop.length])
       }
       case 'Enter':
         e.preventDefault()
@@ -1076,25 +1398,58 @@ export default function App() {
   }, [toks, tokA, tokB])
   const near = (i: number) => !!fragment && i >= fragment[0] && i <= fragment[1]
 
+  // Only the wrapped column shows lines, so only it shows bullets.
+  const bullets = useMemo(() => (wrap ? bulletMarks(toks) : new Set<string>()), [toks, wrap])
+
   const renderWord = (t: Tok, i = -1) => {
-    const cls = [near(i) ? 'near' : '', clarity && i >= 0 ? report.cls[i] : ''].filter(Boolean).join(' ') || undefined
-    return flap.has(t.id) ? (
+    const within = (r?: Range) => !!r && i >= r[0] && i < r[1]
+    const cls =
+      [
+        bullets.has(t.id) && 'bullet',
+        near(i) && 'near',
+        !t.kept && rewriting.some(within) && 'rewriting',
+        !range && offers.some((o) => within(o.where)) && 'reached',
+        within(offer?.where) && 'offered',
+      ]
+        .filter(Boolean)
+        .join(' ') || undefined
+    return knobs.motion && flap.has(t.id) ? (
       <span key={t.id} className={cls}>
-        <Flap text={t.t} from={flap.get(t.id)} />
+        <Flap text={drawn(t.t)} from={flap.get(t.id)} />
       </span>
     ) : (
       <span key={t.id} className={cls} data-w={t.k === 'w' ? t.id : undefined}>
-        {t.t}
+        {drawn(t.t)}
       </span>
     )
   }
+
+  /** The text with the fix in place: corrections in color, dropped words struck out. */
+  const renderFix = () =>
+    fixShown?.map((e, i) => {
+      if ('same' in e) {
+        return (
+          <span key={i}>
+            {e.same.map((t) => (bullets.has(t.id) ? <span key={t.id} className="bullet">{t.t}</span> : drawn(t.t)))}
+          </span>
+        )
+      }
+      const [was, now] = [drawn(e.was), drawn(e.now)]
+      const cut = !now.trim() && !!was.trim()
+      return (
+        <span key={i} className={`pv${cut ? ' cut' : ''}`}>
+          {/* A flipping word can't wrap, so longer changes just appear. */}
+          {knobs.motion && !cut && !/\s/.test(now) ? <Flap text={now} from={was} /> : cut ? was : now}
+        </span>
+      )
+    })
 
   const renderTokens = () => {
     const out: ReactNode[] = []
     let i = 0
     // While trying an option, show exactly what it changes, including any
     // small repair it makes elsewhere in the sentence.
-    const pvNext = preview != null ? fitted[preview]?.next : undefined
+    const pvNext = preview != null ? nextFor(preview) : undefined
     const pv = pvNext ? diffRegion(toks, pvNext) : null
     const selStart = pv ? Math.min(pv.p, tokA) : tokA
     const selEnd = pv ? Math.max(pv.endA - 1, tokB, pv.p - 1) : tokB
@@ -1106,11 +1461,15 @@ export default function App() {
         }
         if (pv && pvNext) {
           plain(selStart, pv.p)
-          const added = toText(pvNext.slice(pv.p, pv.endB))
-          const removed = toText(toks.slice(pv.p, pv.endA))
+          const added = drawn(toText(pvNext.slice(pv.p, pv.endB)))
+          const removed = drawn(toText(toks.slice(pv.p, pv.endA)))
           inner.push(
             <span key="pv" className={`pv${added.trim() ? '' : ' cut'}`}>
-              <Flap text={added.trim() ? added : removed} from={removed} />
+              {knobs.motion ? (
+                <Flap text={added.trim() ? added : removed} from={removed} />
+              ) : (
+                added.trim() ? added : removed
+              )}
             </span>,
           )
           plain(pv.endA, selEnd + 1)
@@ -1132,18 +1491,30 @@ export default function App() {
   }
 
 
+  /** Clicking a key in the hint goes through the same handler as pressing it. */
+  const pressKey = (key: string) =>
+    areaRef.current?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+
   return (
-    <div className="app">
+    <div className={`app${knobs.motion ? '' : ' still'}`}>
       <header className="bar">
-        <div className="brand">
-          Sentence<span className="dot">.</span>
-        </div>
+        <PadsMenu
+          pads={orderedPads}
+          current={padState.current}
+          sort={padSort}
+          onSort={setPadSort}
+          onOpen={openPad}
+          onDelete={deletePad}
+          onNew={newPad}
+          sampleSize={sampleSize}
+        />
+        <ViewToggle view={view} onView={changeView} />
         <nav className="tools">
-          {issue && (
-            <div className={`check${checkOpen ? ' open' : ''}`}>
+          {rules.length > 0 && (
+            <div className={`check${checkOpen ? ' open' : ''}${rules[0].rule === 'mistakes' ? '' : ' style'}`}>
               <button
                 className="check-icon"
-                aria-label={checkOpen ? 'Hide the check' : `Check: ${issue}`}
+                aria-label={checkOpen ? 'Hide the check' : `Check: ${summary}`}
                 aria-expanded={checkOpen}
                 title={checkOpen ? undefined : 'Something to check'}
                 onMouseDown={(e) => e.preventDefault()}
@@ -1156,39 +1527,67 @@ export default function App() {
                 </svg>
               </button>
               {checkOpen && (
-                <p className="issue">
-                  {issue}
-                  {fixNext && (
-                    <button className="fix" onMouseDown={(e) => e.preventDefault()} onClick={applyFix}>
-                      Fix it
-                    </button>
-                  )}
-                </p>
+                <ul className="issues">
+                  {rules.map((r) => (
+                    <li key={r.rule}>
+                      <span>{r.label}</span>
+                      <span className="count">{r.count}</span>
+                      <button
+                        className="fix"
+                        aria-label={`Fix ${r.label.toLowerCase()}`}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onMouseEnter={() => setTryFix(r.rule)}
+                        onMouseLeave={() => setTryFix(null)}
+                        onFocus={() => setTryFix(r.rule)}
+                        onBlur={() => setTryFix(null)}
+                        onClick={() => applyFix(r.rule)}
+                      >
+                        Fix it
+                      </button>
+                    </li>
+                  ))}
+                </ul>
               )}
             </div>
           )}
+          <div className="copy">
+            <button className="ghost ghost-icon" aria-label="Copy" title="Copy" onClick={copy} disabled={!text.trim()}>
+              <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.25" aria-hidden>
+                <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+                <path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5" />
+              </svg>
+            </button>
+            {copyNote && <div className="toast">{copyNote}</div>}
+          </div>
           <button
-            className={`ghost${clarity ? ' on' : ''}`}
-            aria-pressed={clarity}
+            className={`ghost ghost-icon${aboutOpen ? ' on' : ''}`}
+            aria-label={aboutOpen ? 'Close About' : 'About'}
+            title={aboutOpen ? 'Close' : 'About'}
+            aria-expanded={aboutOpen}
+            aria-controls="about"
             onMouseDown={(e) => e.preventDefault()}
-            onClick={toggleClarity}
-            title="Mark hard sentences, adverbs, passive voice and wordy phrases"
+            onClick={() => setAboutOpen((v) => !v)}
           >
-            Clarity
-          </button>
-          <KnobsMenu knobs={knobs} onChange={setKnobs} />
-          <button className="ghost" onClick={copy} disabled={!text.trim()}>
-            Copy
-          </button>
-          <PadsMenu pads={padState.pads} current={padState.current} onOpen={openPad} onDelete={deletePad} />
-          <button className="ghost" onClick={newPad} title="Save this pad and start a new one">
-            New
+            {/* No circle, so it isn't mistaken for the check's icon. */}
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden>
+              <path
+                d={aboutOpen ? 'M4.5 4.5l7 7M11.5 4.5l-7 7' : 'M5.25 5.75a2.75 2.75 0 1 1 4.2 2.33C8.5 8.67 8 9.1 8 10.1'}
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.25"
+                strokeLinecap="round"
+              />
+              {!aboutOpen && <circle cx="8" cy="12.75" r="0.8" fill="currentColor" />}
+            </svg>
           </button>
         </nav>
       </header>
 
+      {aboutOpen && <About onClose={() => setAboutOpen(false)} />}
+
       <main
-        className="stage"
+        ref={stageRef}
+        className={`stage${wrap ? ' wrap' : ''}${range ? ' locked' : ''}`}
         onMouseDown={(e) => {
           if (e.target === e.currentTarget && range) {
             e.preventDefault()
@@ -1199,20 +1598,31 @@ export default function App() {
         <div className="column">
           {/* The visible text is drawn underneath; the textarea on top takes
               the typing, caret and selection, with its own letters invisible. */}
-          <div className={`surface${range ? ' focusing listing' : ''}${clarity ? ' clarity' : ''}`}>
+          <div className={`surface${fixShown ? ' fixing' : range ? ' focusing' : ''}${range && !knobs.dim ? ' undimmed' : ''}${offer ? ' offering' : ''}`}>
             <div className="text mirror" aria-hidden>
-              {renderTokens()}
+              {renderFix() ?? renderTokens()}
               {ghostText && <span className="ghost-text">{ghostText}</span>}
-              {'\u200b'}
+              <span ref={endRef} className="end">
+                {'\u200b'}
+              </span>
             </div>
             <textarea
               ref={areaRef}
               className="text area"
-              value={text}
+              value={drawn(text)}
               spellCheck={false}
               placeholder="Write a sentence."
               aria-label="Your text"
-              onChange={(e) => onType(e.target.value)}
+              onChange={(e) => {
+                const { value, selectionEnd } = e.target
+                if (wrap) return onType(value)
+                // A typed line break is redrawn as a space, which would send
+                // the caret to the end.
+                if (value.includes('\n')) pendingCaret.current = selectionEnd
+                onType(restoreBreaks(text, value, selectionEnd))
+              }}
+              onCopy={onCopyOrCut}
+              onCut={onCopyOrCut}
               onSelect={readSelection}
               onKeyDown={onKeyDown}
               onFocus={() => {
@@ -1220,52 +1630,18 @@ export default function App() {
                 readSelection()
               }}
               onBlur={() => setFocused(false)}
-              onMouseDown={(e) => {
-                // A plain click on a word inside the open span selects just
-                // that word, instead of collapsing to a caret.
-                if (range && e.button === 0 && e.detail === 1 && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
-                  const id = wordAtPoint(e.clientX, e.clientY)
-                  const w = id ? words.findIndex((i) => toks[i].id === id) : -1
-                  if (w >= range[0] && w <= range[1]) {
-                    e.preventDefault()
-                    setPreview(null)
-                    const s = { anchor: w, focus: w }
-                    setSel((prev) => (sameSel(prev, s) ? prev : s))
-                    return
-                  }
-                }
-                dragging.current = true
-              }}
+              onMouseDown={() => (dragging.current = true)}
               onMouseMove={(e) => onHover(e.clientX, e.clientY)}
               onMouseLeave={() => onHover(-1, -1)}
-              onMouseUp={() => {
-                dragging.current = false
-                // Snap a dragged or double-clicked selection onto whole words.
-                requestAnimationFrame(() => {
-                  const el = areaRef.current
-                  if (!el || el.selectionStart === el.selectionEnd) return
-                  const s = wordsIn(toks, el.selectionStart, el.selectionEnd)
-                  if (!s) return
-                  const [a, b] = charRange(toks, s)
-                  el.setSelectionRange(a, b)
-                  setSel((prev) => (sameSel(prev, s) ? prev : s))
-                })
-              }}
             />
             <Panel
-              open={panelOpen}
-              anchorKey={range ? `${range[0]}:${range[1]}` : ''}
+              open={panelOpen && !fixShown}
+              anchorKey={range ? `${range[0]}:${range[1]}:${view}` : ''}
+              wrap={wrap}
               items={items}
-              loading={altsLoading && !alts.error}
-              pending={alts.key === altKey && alts.loading && rawItems.length > 0}
-              error={
-                alts.key === altKey
-                  ? alts.error ||
-                    (!altsLoading && rawItems.length > 0 && items.length === 0
-                      ? 'None of these fit the sentence as it stands.'
-                      : undefined)
-                  : undefined
-              }
+              loading={altsLoading}
+              slots={knobs.options}
+              error={altsError}
               original={selText}
               preview={preview}
               onCommit={keep}
@@ -1273,36 +1649,48 @@ export default function App() {
             />
           </div>
 
-          {!hinted && text.trim() && (
-            <p className="hint">Double-click a word to try others. Tab takes a suggestion.</p>
-          )}
-
-          {clarity && text.trim() && (
-            <ClarityBar
-              report={report}
-              tight={tightNow}
-              onPick={pickMark}
-              onTighten={tighten}
-              onUse={applyTight}
-              onDismiss={() => setTight(null)}
+          {offer && (
+            <Offer
+              key={offer.from}
+              from={offer.from}
+              to={offer.to}
+              why={offer.why}
+              left={offers.length}
+              onAccept={acceptOffer}
+              onSkip={skipOffer}
             />
           )}
 
+          {knobs.hints && !hinted && text.trim() && (
+            <p className="hint">Suggestions appear as you write. Press tab to take one.</p>
+          )}
+
+          {knobs.hints && hinted && words.length > 0 && (
+            <p className="hint">
+              {words.length} {words.length === 1 ? 'word' : 'words'}
+              <PaceNote pace={pace} />
+            </p>
+          )}
         </div>
       </main>
 
+      {!wrap && !range && <Scrollbar stage={stageRef} />}
 
-      {knobs.timing && timing && (
-        <div className="timing" aria-live="off">
-          <span className="timing-word">{timing.word}</span>
-          {' '}
-          {timing.source}
-          {timing.thes != null && ` · thesaurus ${fmtMs(timing.thes)}`}
-          {timing.first != null && timing.done !== 0 && ` · first ${fmtMs(timing.first)}`}
-          {timing.done != null
-            ? ` · ${timing.failed ? 'failed after' : 'all'} ${fmtMs(timing.done)}`
-            : ' · waiting'}
-        </div>
+      {knobs.hints && (panelOpen || (openable && focused && !range)) && (
+        <KeyHint open={panelOpen} onKey={pressKey} />
+      )}
+
+      {import.meta.env.DEV && (
+        <DevPanel
+          onText={prefill}
+          firstRun={!!firstRun}
+          onFirstRun={toggleFirstRun}
+          sampleSize={sampleSize}
+          onSampleSize={setSampleSize}
+          knobs={knobs}
+          onKnobs={changeKnobs}
+          timing={timing ? describeTiming(timing) : ''}
+        />
       )}
 
       {toast && <div className="toast">{toast}</div>}

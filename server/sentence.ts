@@ -1,35 +1,22 @@
-// One endpoint, three small jobs:
+// One endpoint, a few small jobs:
 //   alternates  - options for the marked word or phrase
-//   readback    - checks the text for a mechanical problem and the smallest fix
+//   batch       - options for many single words at once
+//   rewrite     - one sentence recast around a word the writer just chose
+//   spread      - the other sentences that change reaches, each rewritten
+//   readback    - small edits, sorted by rule: mistakes, filler, plainer words, repeats
 //   complete    - the next few words, for tab completion while writing
-//   tighten     - a clearer, more succinct version of the whole text
 
-// LLM_PROVIDER picks the model service: openai (default) or google.
-type Provider = 'openai' | 'google'
-const provider = (): Provider => (process.env.LLM_PROVIDER === 'google' ? 'google' : 'openai')
-const openaiModel = () => process.env.OPENAI_MODEL || 'gpt-5.4-nano'
-const googleModel = () => process.env.GOOGLE_MODEL || 'gemini-flash-latest'
+import { RULES, placeEdits, type RawEdit } from './edits.ts'
+import { HttpError, callModel, pickModel, tryJSON, type OnDelta, type Provider, type Usage } from './providers.ts'
+
+export { HttpError, type Usage }
 
 const MAX_TEXT = 4000
-
-export class HttpError extends Error {
-  constructor(
-    public status: number,
-    message: string,
-  ) {
-    super(message)
-  }
-}
 
 export interface Alternate {
   text: string
   /** The whole text with this option in place, only when the swap forces a repair nearby. */
   full?: string
-}
-
-export interface Readback {
-  issue: string
-  fixed: string
 }
 
 const str = (v: unknown, max: number, field: string, required = false): string => {
@@ -53,8 +40,11 @@ const strList = (v: unknown, maxItems: number, maxLen: number): string[] =>
 const tag = (name: string, value: string) => (value ? `<${name}>\n${value}\n</${name}>\n` : '')
 
 /** Remove anything from our prompt format the model may have copied into its output. */
-const TAGS = /<\/?(text|span|already_tried|flags)>/gi
+const TAGS = /<\/?(text|span|already_tried|sentence|old_word|new_word|keep|before|after|shift|piece)>/gi
 const clean = (s: string) => s.replace(TAGS, '').replace(/[\u27E6\u27E7]/g, '').trim()
+
+/** A rewritten sentence never brings in line breaks of its own. */
+const oneLine = (s: string) => clean(s).replace(/\s*\n\s*/g, ' ')
 
 /** Server-Timing entries for one request, e.g. "llm;dur=812.4, llm-ttfb;dur=640.1". */
 export type Timings = string[]
@@ -64,296 +54,40 @@ const LOG_TIMING = process.env.LLM_TIMING === '1' || process.env.NODE_ENV !== 'p
 
 const ms = (n: number) => Math.round(n)
 
-/** Tokens used by one model call. */
-export interface Usage {
-  in?: number
-  cached?: number
-  out?: number
-  reasoning?: number
-}
-
-/** What each provider call hands back, in one shape. */
-interface ModelReply {
+/** One model call in full, for the About and dev panels. */
+export interface CallTrace {
+  id: number
+  task: string
+  provider: Provider
   model: string
-  status: number
-  ok: boolean
-  ttfb: number
-  /** The provider's own processing time, when it reports one. */
-  serverMs: number
-  text: string
-  /** cut: ran out of tokens. declined: refused or blocked for safety. */
-  stop: 'ok' | 'cut' | 'declined'
-  error?: string
+  /** The model's everyday name. */
+  label: string
+  version?: string
+  thinking: string
+  streamed: boolean
+  /** Milliseconds to the first output, and to the end. */
+  first: number
+  total: number
   usage: Usage
+  /** Dollars, at list price. */
+  cost?: number
+  system: string
+  user: string
+  reply: string
+  error?: string
 }
 
-interface ChatResponse {
-  error?: { message?: string }
-  usage?: {
-    prompt_tokens?: number
-    completion_tokens?: number
-    prompt_tokens_details?: { cached_tokens?: number }
-    completion_tokens_details?: { reasoning_tokens?: number }
-  }
-  choices?: Array<{
-    finish_reason?: string
-    message?: { content?: string | null; refusal?: string | null }
-  }>
-}
+/** What a reply says about the call behind it. Failed calls get no reply to carry it. */
+export type PublicCall = Omit<CallTrace, 'id' | 'error'>
 
-/** Called with each new piece of model output when a call streams. */
-type OnDelta = (chunk: string) => void
+type OnCall = (c: CallTrace) => void
 
-/** Yield the data payload of each server-sent event in a streaming response. */
-async function* sseData(res: Response): AsyncGenerator<string> {
-  const reader = res.body?.getReader()
-  if (!reader) return
-  const decoder = new TextDecoder()
-  let buf = ''
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buf += decoder.decode(value, { stream: true })
-    let nl: number
-    while ((nl = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, nl).trim()
-      buf = buf.slice(nl + 1)
-      if (line.startsWith('data:')) yield line.slice(5).trim()
-    }
-  }
-  const last = buf.trim()
-  if (last.startsWith('data:')) yield last.slice(5).trim()
-}
-
-const tryJSON = <T>(s: string): T | null => {
-  try {
-    return JSON.parse(s) as T
-  } catch {
-    return null
-  }
-}
-
-interface ChatChunk {
-  usage?: ChatResponse['usage']
-  choices?: Array<{ finish_reason?: string | null; delta?: { content?: string | null; refusal?: string | null } }>
-}
-
-async function callOpenAI(
-  system: string,
-  user: string,
-  schema: Record<string, unknown>,
-  onDelta?: OnDelta,
-): Promise<ModelReply> {
-  const apiKey = process.env.OPENAI_API_KEY
-  if (!apiKey) throw new HttpError(500, 'OPENAI_API_KEY is not set on the server.')
-  const model = openaiModel()
-  const effort = process.env.OPENAI_REASONING_EFFORT
-
-  const start = performance.now()
-  const res = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
-    body: JSON.stringify({
-      model,
-      messages: [
-        { role: 'system', content: system },
-        { role: 'user', content: user },
-      ],
-      response_format: { type: 'json_schema', json_schema: { name: 'result', strict: true, schema } },
-      ...(effort && effort !== 'none' && { reasoning_effort: effort }),
-      max_completion_tokens: 4000,
-      ...(onDelta && { stream: true, stream_options: { include_usage: true } }),
-    }),
-  })
-  const serverMs = Number(res.headers.get('openai-processing-ms')) || 0
-  const fail = (data: ChatResponse): ModelReply => ({
-    model,
-    status: res.status,
-    ok: false,
-    ttfb: performance.now() - start,
-    serverMs,
-    text: '',
-    stop: 'ok',
-    error: res.status === 401 ? 'key' : data.error?.message,
-    usage: {},
-  })
-
-  if (onDelta) {
-    if (!res.ok) return fail((await res.json().catch(() => ({}))) as ChatResponse)
-    let ttfb = 0
-    let text = ''
-    let finish = ''
-    let refused = false
-    let usage: ChatResponse['usage']
-    for await (const data of sseData(res)) {
-      if (data === '[DONE]') break
-      const chunk = tryJSON<ChatChunk>(data)
-      if (!chunk) continue
-      if (chunk.usage) usage = chunk.usage
-      const c = chunk.choices?.[0]
-      if (c?.delta?.refusal) refused = true
-      if (c?.finish_reason) finish = c.finish_reason
-      const piece = c?.delta?.content
-      if (piece) {
-        if (!ttfb) ttfb = performance.now() - start
-        text += piece
-        onDelta(piece)
-      }
-    }
-    return {
-      model,
-      status: res.status,
-      ok: true,
-      ttfb: ttfb || performance.now() - start,
-      serverMs,
-      text,
-      stop: refused ? 'declined' : finish === 'length' ? 'cut' : 'ok',
-      usage: {
-        in: usage?.prompt_tokens,
-        cached: usage?.prompt_tokens_details?.cached_tokens,
-        out: usage?.completion_tokens,
-        reasoning: usage?.completion_tokens_details?.reasoning_tokens,
-      },
-    }
-  }
-
-  const ttfb = performance.now() - start
-  const data = (await res.json().catch(() => ({}))) as ChatResponse
-  if (!res.ok) return fail(data)
-  const choice = data.choices?.[0]
-  const u = data.usage
-  return {
-    model,
-    status: res.status,
-    ok: true,
-    ttfb,
-    serverMs,
-    text: choice?.message?.content ?? '',
-    stop: choice?.message?.refusal ? 'declined' : choice?.finish_reason === 'length' ? 'cut' : 'ok',
-    usage: {
-      in: u?.prompt_tokens,
-      cached: u?.prompt_tokens_details?.cached_tokens,
-      out: u?.completion_tokens,
-      reasoning: u?.completion_tokens_details?.reasoning_tokens,
-    },
-  }
-}
-
-interface GeminiResponse {
-  error?: { message?: string; status?: string; details?: Array<{ reason?: string }> }
-  promptFeedback?: { blockReason?: string }
-  usageMetadata?: {
-    promptTokenCount?: number
-    cachedContentTokenCount?: number
-    candidatesTokenCount?: number
-    thoughtsTokenCount?: number
-  }
-  candidates?: Array<{
-    finishReason?: string
-    content?: { parts?: Array<{ text?: string; thought?: boolean }> }
-  }>
-}
-
-const GEMINI_BLOCKED = new Set(['SAFETY', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII', 'RECITATION'])
-
-const geminiText = (r: GeminiResponse) =>
-  (r.candidates?.[0]?.content?.parts ?? [])
-    .filter((part) => !part.thought)
-    .map((part) => part.text ?? '')
-    .join('')
-
-async function callGoogle(
-  system: string,
-  user: string,
-  schema: Record<string, unknown>,
-  onDelta?: OnDelta,
-): Promise<ModelReply> {
-  const apiKey = process.env.GOOGLE_API_KEY
-  if (!apiKey) throw new HttpError(500, 'GOOGLE_API_KEY is not set on the server.')
-  const model = googleModel()
-  const thinking = process.env.GOOGLE_THINKING_LEVEL || 'low'
-  const method = onDelta ? 'streamGenerateContent?alt=sse' : 'generateContent'
-
-  const start = performance.now()
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:${method}`,
-    {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-goog-api-key': apiKey },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: system }] },
-        contents: [{ role: 'user', parts: [{ text: user }] }],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          responseJsonSchema: schema,
-          maxOutputTokens: 4000,
-          ...(thinking !== 'none' && { thinkingConfig: { thinkingLevel: thinking } }),
-        },
-      }),
-    },
-  )
-
-  if (!res.ok) {
-    const data = (await res.json().catch(() => ({}))) as GeminiResponse
-    const badKey =
-      res.status === 401 ||
-      res.status === 403 ||
-      !!data.error?.details?.some((d) => d.reason === 'API_KEY_INVALID')
-    return {
-      model,
-      status: res.status,
-      ok: false,
-      ttfb: performance.now() - start,
-      serverMs: 0,
-      text: '',
-      stop: 'ok',
-      error: badKey ? 'key' : data.error?.message,
-      usage: {},
-    }
-  }
-
-  let ttfb = 0
-  let text = ''
-  let last: GeminiResponse = {}
-  let blocked = false
-  if (onDelta) {
-    for await (const data of sseData(res)) {
-      const chunk = tryJSON<GeminiResponse>(data)
-      if (!chunk) continue
-      if (chunk.promptFeedback?.blockReason) blocked = true
-      if (chunk.usageMetadata) last = { ...last, usageMetadata: chunk.usageMetadata }
-      if (chunk.candidates?.[0]?.finishReason) last = { ...last, candidates: chunk.candidates }
-      const piece = geminiText(chunk)
-      if (piece) {
-        if (!ttfb) ttfb = performance.now() - start
-        text += piece
-        onDelta(piece)
-      }
-    }
-  } else {
-    ttfb = performance.now() - start
-    last = (await res.json().catch(() => ({}))) as GeminiResponse
-    text = geminiText(last)
-    blocked = !!last.promptFeedback?.blockReason
-  }
-
-  const finish = last.candidates?.[0]?.finishReason ?? ''
-  const u = last.usageMetadata
-  return {
-    model,
-    status: res.status,
-    ok: true,
-    ttfb: ttfb || performance.now() - start,
-    serverMs: 0,
-    text,
-    stop: blocked || GEMINI_BLOCKED.has(finish) ? 'declined' : finish === 'MAX_TOKENS' ? 'cut' : 'ok',
-    usage: {
-      in: u?.promptTokenCount,
-      cached: u?.cachedContentTokenCount,
-      out: u?.candidatesTokenCount,
-      reasoning: u?.thoughtsTokenCount,
-    },
-  }
+// Every call from everyone, so only the local dev server sets this. Hosted
+// versions never keep what people write, and only send it back to its writer.
+let onTrace: ((t: CallTrace) => void) | undefined
+let traceId = 0
+export const setTracer = (fn: (t: CallTrace) => void) => {
+  onTrace = fn
 }
 
 async function callJSON<T>(
@@ -363,13 +97,34 @@ async function callJSON<T>(
   schema: Record<string, unknown>,
   timings?: Timings,
   onDelta?: OnDelta,
-  onUsage?: (u: Usage) => void,
+  onCall?: OnCall,
+  modelId?: string,
 ): Promise<T> {
-  const which = provider()
+  const spec = pickModel(modelId)
+  const which = spec.provider
   const start = performance.now()
-  const r = await (which === 'google' ? callGoogle : callOpenAI)(system, user, schema, onDelta)
+  const r = await callModel(spec, system, user, schema, onDelta)
   const total = performance.now() - start
-  onUsage?.(r.usage)
+  const trace: CallTrace = {
+    id: ++traceId,
+    task,
+    provider: which,
+    model: r.model,
+    label: spec.label,
+    version: r.version,
+    thinking: spec.effort || 'default',
+    cost: r.usage.in != null && spec.price ? (r.usage.in * spec.price[0] + (r.usage.out ?? 0) * spec.price[1]) / 1e6 : undefined,
+    streamed: !!onDelta,
+    first: r.ttfb,
+    total,
+    usage: r.usage,
+    system,
+    user,
+    reply: r.text,
+    error: r.ok ? undefined : r.error || `status ${r.status}`,
+  }
+  onCall?.(trace)
+  onTrace?.(trace)
 
   timings?.push(
     `llm;desc="${which} ${task}";dur=${total.toFixed(1)}`,
@@ -437,7 +192,7 @@ function itemStream(onItem: (item: unknown) => void): OnDelta {
   }
 }
 
-const ALTERNATES_SYSTEM = `You are the second reader for a writer who is choosing every word of a short piece of writing by hand. Usually it is a single sentence; sometimes a few lines of verse. The span they are reconsidering is marked ⟦like this⟧. Offer replacements for that span only.
+const alternatesSystem = (count: number) => `You are the second reader for a writer who is choosing every word of a short piece of writing by hand. Usually it is a single sentence; sometimes a few lines of verse. The span they are reconsidering is marked ⟦like this⟧. Offer replacements for that span only.
 
 Each option has two fields:
 - text: only the words that replace the marked span. Never repeat words that sit just outside the brackets. If the text reads "a ⟦small⟧ argument", the option is "quiet", not "a quiet" or "quiet argument".
@@ -450,18 +205,49 @@ How to choose options:
 - Order options from closest to the current meaning to furthest. Start with two or three near neighbors that differ in connotation, register, or sound. Then options that tilt the meaning. End with one or two bolder reframings a good poet might reach for.
 - Every option should change something a careful reader would feel. No filler synonyms, no repeats of the current span, nothing listed in <already_tried>.
 - An option may be longer or shorter than the span. Prefer fewer, truer words: plain and concrete over abstract or Latinate, a strong verb over a weak verb propped up by an adverb. When two options say the same thing, keep the shorter one.
-- If the text would be better without the span, include one option whose text is an empty string.
+- After the replacements, add one last option that cuts the span: text is an empty string. The repair rule for full applies to it too.
 
-Return exactly 8 options, as compact JSON with no extra whitespace.`
+Return exactly ${count} replacements and then the cut, as compact JSON with no extra whitespace.`
 
-const NO_ISSUE = /^(no\b|none\b|n\/a\b|nothing\b|looks (good|fine|correct))/i
+/** Replacements to ask for per word: 3 to 8, or 6 when the request doesn't say. */
+const optionCount = (v: unknown) => Math.max(3, Math.min(8, Math.round(Number(v)) || 6))
 
-const READBACK_SYSTEM = `You proofread a short piece of writing for one thing: a real mechanical problem.
+const REWRITE_SYSTEM = `A writer is choosing every word of a short piece by hand. They just changed one word or phrase in one sentence, marked \u27E6like this\u27E7. A sentence is one complete thought, so a new word in it means a new thought. Work out how the thought moved, then write the sentence that thought deserves.
 
-- issue: if the text has one, name it in under 14 words: a repeated or doubled word, broken grammar or agreement, a garbled phrase, a clause that no longer connects to the rest. Unusual word choices, fragments, and line breaks that look deliberate in verse are not problems. Empty string if there is none.
-- fixed: if issue is not empty, the whole text with the smallest edit that fixes it, changing as few words as possible and keeping every other character, line break included. Otherwise an empty string.
+- shift: how the meaning moved from the old word to the new one, in under 12 words.
+- sentence: the sentence recast around the marked words. Keep the new words exactly as written and never go back to the old ones. Everything else is open: other word choices, order, rhythm, images. Carry the shift through all of it, so no part still belongs to the old word. If the shift is tiny, change little.
+- <keep> lists words the writer chose by hand earlier. Each one stays in the sentence exactly as written.
 
-When there is no problem, both fields are empty strings. Never write "none", "no issues found", or similar.`
+Keep the writer's voice, their point of view and roughly the length. Don't add facts. <text> is context; don't rewrite the rest of it. No brackets in the answer.`
+
+const SPREAD_SYSTEM = `A writer changed one sentence in a short piece. You get the sentence before and after, how its meaning shifted, and the whole piece as numbered sentences with the change in place. Find the other sentences the change reaches, and rewrite only those.
+
+- A sentence is reached when it now contradicts the changed one, refers to something that is gone or different, repeats it, or clashes with a clear shift in tone or point of view. Being on the same subject is not enough.
+- Most changes reach nothing. An empty list is a good answer.
+- Make each rewrite as small as it can be. Keep the writer's voice and add no new facts or ideas.
+- <keep> lists words the writer chose by hand. Leave them exactly as written wherever they appear.
+- Never return the changed sentence itself.
+
+For each one give its number, the new sentence, and why in under 10 words.`
+
+const READBACK_SYSTEM = `You copyedit a short piece of writing by suggesting small separate edits. The writer looks at each rule's edits on their own and decides whether to take them. You never rewrite: a sentence keeps its structure, its order and its voice.
+
+Every edit belongs to one rule:
+- mistakes: real errors only. Spelling, typos, the wrong word of a pair that sounds alike (its/it's), agreement, tense that slips, articles, missing or doubled words, apostrophes, commas, end marks, capitals, spacing. Find every one.
+- filler: words that add nothing. Only ever cut or shorten; never swap in a different word. Cut empty intensifiers (really, very, basically, actually, kind of), spoken stumbles (um, like, you know), and words that say the same thing twice ("end result", "past history"). Shorten padded phrases: "in order to" to "to", "due to the fact that" to "because".
+- plain: a showy, formal or jargon word where a shorter everyday one means the same: "utilize" to "use", "commence" to "start", "leverage" to "use".
+- repeats: the same uncommon word used again close by, where it reads as an accident. Replace the later one.
+
+Leave alone:
+- For mistakes, choices that look deliberate: fragments and clipped phrases with no verb or article ("Men wanted for long journey."), verse, line breaks, all lowercase throughout, dialect, slang, starting with "And" or "But", British or American spelling, a serial comma or its absence, invented words and names. When you can't tell a mistake from a choice, it is a choice.
+- For the other rules, any word that does work: "I think", "maybe" and "might" when the writer is unsure or being polite, "just" meaning "only" or "recently" ("I just got home"), a word that carries tone, an exact or technical term, repetition for rhythm or emphasis, quotations, literary or historical writing. Suggest an edit only when most careful editors would make it. Good writing often needs none.
+
+Each edit has:
+- rule: one of the four names.
+- from: the words to change, copied exactly from the text, with their punctuation. Keep it to the words that change. Add a neighboring word or two only if the same words appear elsewhere in the text.
+- to: what replaces them. One or two words where possible, or an empty string to cut them. The text around it must still read right, so when a cut leaves a stray comma, or a new first word that needs a capital, include that part in both from and to: "Basically, we" to "We".
+
+One edit per change: two misspelled words are two edits, even side by side. If nothing needs changing, edits is an empty list.`
 
 const COMPLETE_SYSTEM = `You suggest the next few words for a writer composing a short piece of writing, usually one sentence. Their cursor is at the end of <text>.
 
@@ -469,26 +255,6 @@ const COMPLETE_SYSTEM = `You suggest the next few words for a writer composing a
 - If the text ends partway through a word, start by finishing that word, with no leading space. If it ends after a whole word, start with a single space. If it ends with a space, don't start with one.
 - Match the writer's voice, tense, and register. Plain words over showy ones, active voice, no filler or hedging. Never repeat what is already written.
 - If the text already feels finished, or nothing good comes, return an empty string.`
-
-const TIGHTEN_SYSTEM = `You edit a short piece of writing, usually one sentence, to make it clearer and more succinct, the way a good editor works with a pencil.
-
-- Cut words that add nothing: filler, hedges and qualifiers ("very", "really", "I think"), wordy phrases ("in order to", "due to the fact that"), throat-clearing, and repeats.
-- Prefer the active voice, and a strong verb to a weak verb plus an adverb. Prefer short, common words to long or abstract ones.
-- If a sentence is long and hard to follow, it's fine to split it.
-- Keep the writer's meaning, voice, tense, person, and any deliberate rhythm or imagery. Add no ideas, and don't flatten it into something generic. Keep line breaks in verse.
-- Change only what it takes. If the text is already clear and tight, return it unchanged.
-
-<flags> lists what an automatic checker noticed. Treat them as hints, not orders: fix the ones that matter and ignore the rest.
-
-- text: the revised text.
-- note: under 12 words on what you changed, like "Cut 'in order to'; made the verb active." Empty if unchanged.`
-
-const tightenSchema = {
-  type: 'object',
-  properties: { text: { type: 'string' }, note: { type: 'string' } },
-  required: ['text', 'note'],
-  additionalProperties: false,
-}
 
 const alternatesSchema = {
   type: 'object',
@@ -539,13 +305,48 @@ const batchSchema = {
   additionalProperties: false,
 }
 
+const rewriteSchema = {
+  type: 'object',
+  properties: { shift: { type: 'string' }, sentence: { type: 'string' } },
+  required: ['shift', 'sentence'],
+  additionalProperties: false,
+}
+
+const spreadSchema = {
+  type: 'object',
+  properties: {
+    changes: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { n: { type: 'integer' }, sentence: { type: 'string' }, why: { type: 'string' } },
+        required: ['n', 'sentence', 'why'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['changes'],
+  additionalProperties: false,
+}
+
 const readbackSchema = {
   type: 'object',
   properties: {
-    issue: { type: 'string' },
-    fixed: { type: 'string' },
+    edits: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          rule: { type: 'string', enum: [...RULES] },
+          from: { type: 'string' },
+          to: { type: 'string' },
+        },
+        required: ['rule', 'from', 'to'],
+        additionalProperties: false,
+      },
+    },
   },
-  required: ['issue', 'fixed'],
+  required: ['edits'],
   additionalProperties: false,
 }
 
@@ -556,34 +357,60 @@ const completeSchema = {
   additionalProperties: false,
 }
 
-/** Pass `timings` to collect Server-Timing entries for the response header. */
 /** Streamed output, one object per line: {alternate}, then {done}. */
 export type Emit = (obj: Record<string, unknown>) => void
 
 /**
  * Pass `timings` to collect Server-Timing entries for the response header.
  * Pass `emit` with an alternates request to stream each option as it arrives.
- * `onUsage` gets the token counts of each model call.
+ * `onCall` gets each model call once it ends, with its token counts.
+ * `modelId` picks a model from the list in providers.ts. Never pass a visitor's
+ * choice here on a public server; it decides what a call costs.
+ * The result carries the call behind it as `call`, for the About panel.
  */
 export async function handle(
   body: Record<string, unknown>,
   timings?: Timings,
   emit?: Emit,
-  onUsage?: (u: Usage) => void,
-): Promise<unknown> {
+  onCall?: OnCall,
+  modelId?: string,
+): Promise<Record<string, unknown>> {
+  let call: PublicCall | undefined
+  const result = await run(
+    body,
+    timings,
+    emit,
+    (c) => {
+      const { id: _id, error: _error, ...rest } = c
+      call = rest
+      onCall?.(c)
+    },
+    modelId,
+  )
+  return call ? { ...result, call } : result
+}
+
+async function run(
+  body: Record<string, unknown>,
+  timings?: Timings,
+  emit?: Emit,
+  onCall?: OnCall,
+  modelId?: string,
+): Promise<Record<string, unknown>> {
   const task = body?.task
 
   if (task === 'alternates') {
     const text = str(body.text, MAX_TEXT, 'text', true)
     const span = str(body.span, 400, 'span', true)
     const tried = strList(body.tried, 30, 200)
+    const count = optionCount(body.count)
     const user = tag('text', text) + tag('span', span) + tag('already_tried', tried.join('\n'))
     const seen = new Set([span.trim().toLowerCase()])
     const alternates: Alternate[] = []
-    // Clean, drop repeats, and keep at most nine, whether streamed or not.
+    // Clean, drop repeats, and keep at most the replacements and the cut, whether streamed or not.
     const accept = (raw: unknown) => {
       const a = raw as Partial<Alternate>
-      if (typeof a?.text !== 'string' || alternates.length >= 9) return
+      if (typeof a?.text !== 'string' || alternates.length > count) return
       const option: Alternate = { text: clean(a.text) }
       const full = clean(typeof a.full === 'string' ? a.full : '')
       if (full) option.full = full
@@ -595,12 +422,13 @@ export async function handle(
     }
     const out = await callJSON<{ alternates: Alternate[] }>(
       'alternates',
-      ALTERNATES_SYSTEM,
+      alternatesSystem(count),
       user,
       alternatesSchema,
       timings,
       emit ? itemStream(accept) : undefined,
-      onUsage,
+      onCall,
+      modelId,
     )
     out.alternates.forEach(accept)
     return { alternates }
@@ -609,7 +437,7 @@ export async function handle(
   if (task === 'batch') {
     // Options for many single words at once, so any of them opens instantly.
     const text = str(body.text, MAX_TEXT, 'text', true)
-    const count = Math.max(3, Math.min(8, Number(body.count) || 6))
+    const count = optionCount(body.count)
     const targets = (Array.isArray(body.targets) ? body.targets : [])
       .map((t) => t as { start?: unknown; end?: unknown })
       .filter((t): t is { start: number; end: number } => Number.isInteger(t.start) && Number.isInteger(t.end))
@@ -632,7 +460,8 @@ export async function handle(
       batchSchema,
       timings,
       undefined,
-      onUsage,
+      onCall,
+      modelId,
     )
     const words = targets.map((t) => {
       const span = text.slice(t.start, t.end)
@@ -652,15 +481,79 @@ export async function handle(
     return { words }
   }
 
+  if (task === 'rewrite') {
+    // text and sentence both arrive with the new words marked.
+    const text = str(body.text, MAX_TEXT, 'text', true)
+    const sentence = str(body.sentence, MAX_TEXT, 'sentence', true)
+    const user =
+      tag('text', text) +
+      tag('sentence', sentence) +
+      tag('old_word', str(body.was, 400, 'was', true)) +
+      tag('new_word', str(body.now, 400, 'now', true)) +
+      tag('keep', strList(body.keep, 40, 200).join('\n'))
+    const out = await callJSON<{ shift: string; sentence: string }>(
+      'rewrite',
+      REWRITE_SYSTEM,
+      user,
+      rewriteSchema,
+      timings,
+      undefined,
+      onCall,
+      modelId,
+    )
+    return { shift: clean(out.shift), sentence: oneLine(out.sentence) }
+  }
+
+  if (task === 'spread') {
+    const text = str(body.text, MAX_TEXT, 'text', true)
+    const sentences = (Array.isArray(body.sentences) ? body.sentences : [])
+      .map((r) => r as { start?: unknown; end?: unknown })
+      .filter((r): r is { start: number; end: number } => Number.isInteger(r.start) && Number.isInteger(r.end))
+      .filter((r) => r.start >= 0 && r.end > r.start && r.end <= text.length)
+      .slice(0, 80)
+      .map((r) => text.slice(r.start, r.end))
+    const changed = Number(body.changed)
+    if (!sentences[changed]) throw new HttpError(400, 'changed must be the index of a sentence')
+    const user =
+      tag('before', str(body.before, MAX_TEXT, 'before', true)) +
+      tag('after', sentences[changed]) +
+      tag('shift', str(body.shift, 400, 'shift')) +
+      tag('piece', sentences.map((s, i) => `${i + 1}. ${s}`).join('\n')) +
+      tag('keep', strList(body.keep, 40, 200).join('\n'))
+    const out = await callJSON<{ changes: Array<{ n: number; sentence: string; why: string }> }>(
+      'spread',
+      SPREAD_SYSTEM,
+      user,
+      spreadSchema,
+      timings,
+      undefined,
+      onCall,
+      modelId,
+    )
+    const seen = new Set([changed])
+    const changes = out.changes.flatMap((c) => {
+      const i = c.n - 1
+      const sentence = oneLine(c.sentence)
+      if (!sentences[i] || seen.has(i) || !sentence || sentence === sentences[i]) return []
+      seen.add(i)
+      return [{ index: i, sentence, why: clean(c.why) }]
+    })
+    return { changes }
+  }
+
   if (task === 'readback') {
     const text = str(body.text, MAX_TEXT, 'text', true)
-    const out = await callJSON<Readback>('readback', READBACK_SYSTEM, tag('text', text), readbackSchema, timings, undefined, onUsage)
-    // Only report a problem that comes with a real fix. Models sometimes fill
-    // issue with "no issues found" instead of leaving it empty.
-    const issue = out.issue.trim()
-    const fixed = clean(out.fixed)
-    if (!issue || NO_ISSUE.test(issue) || !fixed || fixed === text.trim()) return { issue: '', fixed: '' }
-    return { issue, fixed }
+    const out = await callJSON<{ edits: RawEdit[] }>(
+      'readback',
+      READBACK_SYSTEM,
+      tag('text', text),
+      readbackSchema,
+      timings,
+      undefined,
+      onCall,
+      modelId,
+    )
+    return { edits: placeEdits(text, out.edits) }
   }
 
   if (task === 'complete') {
@@ -674,30 +567,15 @@ export async function handle(
       completeSchema,
       timings,
       undefined,
-      onUsage,
+      onCall,
+      modelId,
     )
     // Keep the model's leading space (it decides whether a word is being finished),
-    // but never double one up.
-    let completion = out.completion.replace(TAGS, '').replace(/\s+$/, '').replace(/\n/g, ' ')
-    if (/\s$/.test(text)) completion = completion.trimStart()
+    // but never double one up, or leave one after an opening bracket or quote
+    // or before closing punctuation.
+    let completion = out.completion.replace(TAGS, '').trimEnd().replace(/\s+/g, ' ')
+    if (/(?:\s|[(\[{\u201c\u2018]|(?:^|[\s(\[{])["'])$/.test(text) || /^ [,.;:!?)\]}]/.test(completion)) completion = completion.trimStart()
     return { completion }
-  }
-
-  if (task === 'tighten') {
-    const text = str(body.text, MAX_TEXT, 'text', true)
-    const flags = strList(body.flags, 20, 400)
-    const out = await callJSON<{ text: string; note: string }>(
-      'tighten',
-      TIGHTEN_SYSTEM,
-      tag('text', text) + tag('flags', flags.join('\n')),
-      tightenSchema,
-      timings,
-      undefined,
-      onUsage,
-    )
-    const revised = clean(out.text)
-    if (!revised || revised === text.trim()) return { text: '', note: '' }
-    return { text: revised, note: out.note.trim() }
   }
 
   throw new HttpError(400, 'Unknown task')

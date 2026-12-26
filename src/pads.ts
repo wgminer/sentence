@@ -54,8 +54,37 @@ export function savePads(data: Pads) {
   }
 }
 
+/** Which date orders the list, most recent first. */
+export type PadSort = 'updated' | 'created'
+
+const SORT_KEY = 'sentence:pads-sort'
+
+export function loadPadSort(): PadSort {
+  try {
+    return localStorage.getItem(SORT_KEY) === 'created' ? 'created' : 'updated'
+  } catch {
+    return 'updated'
+  }
+}
+
+export function savePadSort(sort: PadSort) {
+  try {
+    localStorage.setItem(SORT_KEY, sort)
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+export const sortPads = (pads: Pad[], by: PadSort) => [...pads].sort((a, b) => b[by] - a[by])
+
+/** Whether every word of the filter appears somewhere in the pad, in any order. */
+export const matchesPad = (p: Pad, query: string) => {
+  const text = toText(p.toks).toLowerCase()
+  return query.toLowerCase().split(/\s+/).every((w) => text.includes(w))
+}
+
 /** The first line of a pad, for the list. */
-export const padTitle = (p: Pad, max = 48) => {
+export const padTitle = (p: Pad, max = 120) => {
   const t = toText(p.toks).trim().split('\n')[0]
   if (!t) return 'Empty'
   return t.length > max ? t.slice(0, max - 1).trimEnd() + '…' : t
